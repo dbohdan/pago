@@ -6,14 +6,16 @@
 package agent
 
 import (
+	"bufio"
 	"bytes"
-	"context"
 	"errors"
 	"fmt"
 	"io"
+	"net"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -23,7 +25,6 @@ import (
 
 	"filippo.io/age"
 	"github.com/tidwall/redcon"
-	"github.com/valkey-io/valkey-go"
 	"golang.org/x/sys/unix"
 )
 
@@ -206,24 +207,15 @@ func Message(socket string, args ...string) ([]byte, error) {
 		return nil, fmt.Errorf("socket security check failed: %w", err)
 	}
 
-	// Connect to the server.
-	opts, err := valkey.ParseURL("unix://" + socket)
+	conn, err := net.Dial("unix", socket)
 	if err != nil {
-		return nil, fmt.Errorf("failed to parse socket URL: %w", err)
+		return nil, fmt.Errorf("failed to connect to agent: %w", err)
 	}
 
-	opts.DisableCache = true
-
-	client, err := valkey.NewClient(opts)
-	if err != nil {
-		return nil, fmt.Errorf("failed to create Valkey client: %w", err)
-	}
-	defer client.Close()
-
-	ctx := context.Background()
+	defer func() { _ = conn.Close() }()
 
 	// Try a PING to verify the connection.
-	if err := client.Do(ctx, client.B().Ping().Build()).Error(); err != nil {
+	if _, err := doCommand(conn, "PING"); err != nil {
 		return nil, fmt.Errorf("failed to ping agent: %w", err)
 	}
 
@@ -232,17 +224,74 @@ func Message(socket string, args ...string) ([]byte, error) {
 	}
 
 	// Send the command.
-	cmd := client.Do(ctx, client.B().Arbitrary(args...).Build())
-	if err := cmd.Error(); err != nil {
+	result, err := doCommand(conn, args...)
+	if err != nil {
 		return nil, fmt.Errorf("command failed: %w", err)
 	}
 
-	result, err := cmd.ToString()
-	if err != nil {
-		return nil, fmt.Errorf("failed to get result: %w", err)
+	return result, nil
+}
+
+const (
+	respMinLineLen = 3 // type byte + CRLF.
+	respCRLFLen    = 2 // the "\r\n" terminating a line or bulk string.
+)
+
+// doCommand sends a RESP command over conn and reads the server's reply.
+// The agent only replies with simple strings and errors, but the reader
+// handles bulk strings and nulls too so that it does not depend on that.
+func doCommand(conn net.Conn, args ...string) ([]byte, error) {
+	var buf bytes.Buffer
+
+	fmt.Fprintf(&buf, "*%d\r\n", len(args))
+
+	for _, arg := range args {
+		fmt.Fprintf(&buf, "$%d\r\n%s\r\n", len(arg), arg)
 	}
 
-	return []byte(result), nil
+	if _, err := conn.Write(buf.Bytes()); err != nil {
+		return nil, fmt.Errorf("failed to write command: %w", err)
+	}
+
+	reader := bufio.NewReader(conn)
+
+	line, err := reader.ReadString('\n')
+	if err != nil {
+		return nil, fmt.Errorf("failed to read reply: %w", err)
+	}
+
+	if len(line) < respMinLineLen {
+		return nil, errors.New("malformed reply: no CRLF")
+	}
+
+	line = line[:len(line)-respCRLFLen]
+
+	switch line[0] {
+	case '+':
+		return []byte(line[1:]), nil
+	case '-':
+		// valkey-go stripped the "ERR " prefix from error replies.
+		return nil, errors.New(strings.TrimPrefix(line[1:], "ERR "))
+	case '$':
+		n, err := strconv.Atoi(line[1:])
+		if err != nil {
+			return nil, fmt.Errorf("invalid bulk length: %w", err)
+		}
+
+		if n < 0 {
+			return nil, errors.New("nil reply")
+		}
+
+		data := make([]byte, n+respCRLFLen)
+
+		if _, err := io.ReadFull(reader, data); err != nil {
+			return nil, fmt.Errorf("failed to read bulk string: %w", err)
+		}
+
+		return data[:n], nil
+	default:
+		return nil, fmt.Errorf("unexpected reply: %q", line)
+	}
 }
 
 // Ping sends a PING command to the agent to check if it's running and responsive.
@@ -254,7 +303,7 @@ func Ping(socket string) error {
 
 // Decrypt sends a DECRYPT command to the agent to decrypt the provided data.
 func Decrypt(socket string, data []byte) ([]byte, error) {
-	return Message(socket, "DECRYPT", valkey.BinaryString(data))
+	return Message(socket, "DECRYPT", string(data))
 }
 
 // checkDirSecurity verifies that a directory is owned by the current user
