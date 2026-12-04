@@ -21,9 +21,25 @@ _pago_subcommand_options[log]="-n --max-count"
 _pago_subcommand_options[pick]="-j --json -k --key --raw"
 _pago_subcommand_options[show]="-j --json -k --key -K --keys -p --pick --raw"
 
-# Fetch entries dynamically using `pago find`.
+# Fetch entries dynamically from the store.
 _pago_find_entries() {
-    command -v pago &>/dev/null && pago find 2>/dev/null
+    local dir=${PAGO_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/pago}
+    local store=$dir/store
+    [[ -d $store ]] || return
+
+    local globstar_setting nullglob_setting
+    globstar_setting=$(shopt -p globstar)
+    nullglob_setting=$(shopt -p nullglob)
+    shopt -s globstar nullglob
+    local files=("$store"/**/*.age)
+    eval "$globstar_setting"
+    eval "$nullglob_setting"
+
+    local file entry
+    for file in "${files[@]}"; do
+        entry=${file#"$store"/}
+        printf '%s\n' "${entry%.age}"
+    done
 }
 
 # Complete global options.

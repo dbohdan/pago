@@ -25,6 +25,23 @@ function __pago_no_subcommand
     not __fish_seen_subcommand_from $__pago_cmd_groups
 end
 
+function __pago_find_entries
+    if set --query PAGO_DIR
+        set --function dir "$PAGO_DIR"
+    else if set --query XDG_DATA_HOME
+        set --function dir "$XDG_DATA_HOME"/pago
+    else
+        set --function dir "$HOME"/.local/share/pago
+    end
+
+    set --local store $dir/store
+
+    for file in $store/**/*.age
+        set file (string replace -- "$store/" "" "$file")
+        string replace --regex '\.age$' '' -- "$file"
+    end
+end
+
 complete -c pago -f
 
 # Commands without options.
@@ -69,14 +86,14 @@ for cmd in $clip_commands
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s p -l pick -d "Pick entry using fuzzy finder"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -l raw -d "Copy the entire entry verbatim without parsing TOML"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s t -l timeout -d "Clipboard timeout" -r
-    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(pago find)"
+    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(__pago_find_entries)"
 end
 
 # `copy` command options.
 complete -c pago -n __pago_no_subcommand -a copy -d "Duplicate a password entry"
 for cmd in $copy_commands
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s f -l force -d "Overwrite existing destination entry"
-    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(pago find)"
+    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(__pago_find_entries)"
 end
 
 # `delete` command options.
@@ -84,7 +101,7 @@ complete -c pago -n __pago_no_subcommand -a delete -d "Delete password entry"
 for cmd in $delete_commands
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s f -l force -d "Do not ask to confirm"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s p -l pick -d "Pick entry using fuzzy finder"
-    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(pago find)"
+    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(__pago_find_entries)"
 end
 
 # `edit` command options.
@@ -96,7 +113,7 @@ for cmd in $edit_commands
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s p -l pick -d "Pick entry using fuzzy finder"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -l save -d "Allow saving edited entry"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -l no-save -d "Disallow saving edited entry"
-    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(pago find)"
+    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(__pago_find_entries)"
 end
 
 # `find` command options.
@@ -130,13 +147,13 @@ for cmd in $pick_commands
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s j -l json -d "Output result as JSON"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s k -l key -d "Retrieve a key from a TOML entry" -r
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -l raw -d "Output the entire entry verbatim without parsing TOML"
-    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(pago find)"
+    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(__pago_find_entries)"
 end
 
 # `rename` command options.
 complete -c pago -n __pago_no_subcommand -a rename -d "Rename or move a password entry"
 for cmd in $rename_commands
-    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(pago find)"
+    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(__pago_find_entries)"
 end
 
 # `show` command options.
@@ -147,7 +164,7 @@ for cmd in $show_commands
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s K -l keys -d "List keys in a TOML entry"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s p -l pick -d "Pick entry using fuzzy finder"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -l raw -d "Output the entire entry verbatim without parsing TOML"
-    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(pago find)"
+    complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(__pago_find_entries)"
 end
 
 # `version` command options.
