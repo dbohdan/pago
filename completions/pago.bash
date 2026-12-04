@@ -10,7 +10,7 @@ _pago_global_options="-a --agent --confirm --no-confirm -d --dir -e --expire --g
 # Subcommand options.
 declare -A _pago_subcommand_options
 _pago_subcommand_options[add]="-l --length -p --pattern -f --force -i --input -m --multiline -r --random -t --trim"
-_pago_subcommand_options[clip]="-c --command -k --key -p --pick -t --timeout"
+_pago_subcommand_options[clip]="-c --command -k --key -p --pick --raw -t --timeout"
 _pago_subcommand_options[copy]="-f --force"
 _pago_subcommand_options[delete]="-f --force -p --pick"
 _pago_subcommand_options[edit]="-f --force --mouse --no-mouse -p --pick --save --no-save"
@@ -18,8 +18,8 @@ _pago_subcommand_options[find]="-j --json"
 _pago_subcommand_options[generate]="-l --length -p --pattern"
 _pago_subcommand_options[git]="--git-command"
 _pago_subcommand_options[log]="-n --max-count"
-_pago_subcommand_options[pick]="-j --json -k --key"
-_pago_subcommand_options[show]="-j --json -k --key -K --keys -p --pick"
+_pago_subcommand_options[pick]="-j --json -k --key --raw"
+_pago_subcommand_options[show]="-j --json -k --key -K --keys -p --pick --raw"
 
 # Fetch entries dynamically using `pago find`.
 _pago_find_entries() {

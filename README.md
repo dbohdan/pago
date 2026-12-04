@@ -347,6 +347,22 @@ When an entry is parsed as TOML, pago can retrieve scalar values (strings, numbe
 Arrays and non-string scalars are encoded as TOML for output.
 pago cannot retrieve tables directly, but it can traverse them to access nested values.
 
+To output an entire TOML entry verbatim instead of a single value, use the option `--raw` with `show`, `pick`, or `clip`.
+
+```shell
+# Show the whole TOML entry.
+pago show --raw services/my-api
+# => # TOML
+# => user = "jdoe"
+# => password = "abcdef"
+# => ...
+
+# Copy the TOML entry to the clipboard.
+pago clip --raw services/my-api
+```
+
+`--raw` cannot be combined with `-k`/`--key`, `-K`/`--keys`, or `--json`.
+
 ### JSON output
 
 `find` and `show` accept `--json` for machine-readable output:

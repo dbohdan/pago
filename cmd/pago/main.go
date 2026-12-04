@@ -307,6 +307,7 @@ type ClipCmd struct {
 	Command string        `short:"c" env:"${ClipEnv}" help:"Command for copying text from stdin to clipboard (${env})"`
 	Key     []string      `short:"k" help:"Retrieve a key from a TOML entry (repeatable)"`
 	Pick    bool          `short:"p" help:"Pick entry using fuzzy finder"`
+	Raw     bool          `help:"Copy the entire entry verbatim without parsing TOML"`
 	Timeout pago.Duration `short:"t" env:"${TimeoutEnv}" default:"30" help:"Clipboard timeout (Go duration or integer seconds, 0 to disable, ${env})"`
 }
 
@@ -382,6 +383,18 @@ func decryptEntry(agentExecutable string, agentExpire time.Duration, agentMemloc
 	}
 
 	return string(content), nil
+}
+
+// rawEntry returns the decrypted contents of an entry verbatim, without
+// parsing it as TOML or resolving a key. The result is the exact plaintext
+// stored in the entry, including any trailing newline.
+func rawEntry(agentExecutable string, agentExpire time.Duration, agentMemlock bool, agentSocket, identities, passwordStore, name string) (string, error) {
+	content, err := decryptEntry(agentExecutable, agentExpire, agentMemlock, agentSocket, identities, passwordStore, name)
+	if err != nil {
+		return "", fmt.Errorf("failed to decrypt entry: %w", err)
+	}
+
+	return content, nil
 }
 
 // isTOML returns whether content is a TOML entry.
@@ -550,6 +563,10 @@ func (cmd *ClipCmd) Run(config *Config) error {
 		printRepr(cmd)
 	}
 
+	if err := checkRawConflicts(cmd.Raw, false, false, cmd.Key); err != nil {
+		return err
+	}
+
 	name := cmd.Name
 	if cmd.Pick {
 		picked, err := input.PickEntry(config.Store, name)
@@ -568,17 +585,33 @@ func (cmd *ClipCmd) Run(config *Config) error {
 		return fmt.Errorf("%w: %v", pago.ErrEntryNotFound, name)
 	}
 
-	password, err := getPassword(
-		config.AgentExecutable,
-		config.Expire.Duration(),
-		config.Memlock,
-		config.Socket,
-		config.Identities,
-		config.Store,
-		name,
-		cmd.Key,
-		false,
-	)
+	var password string
+	var err error
+
+	if cmd.Raw {
+		password, err = rawEntry(
+			config.AgentExecutable,
+			config.Expire.Duration(),
+			config.Memlock,
+			config.Socket,
+			config.Identities,
+			config.Store,
+			name,
+		)
+	} else {
+		password, err = getPassword(
+			config.AgentExecutable,
+			config.Expire.Duration(),
+			config.Memlock,
+			config.Socket,
+			config.Identities,
+			config.Store,
+			name,
+			cmd.Key,
+			false,
+		)
+	}
+
 	if err != nil {
 		return fmt.Errorf("failed to get password: %w", err)
 	}
@@ -1131,13 +1164,23 @@ type PickCmd struct {
 
 	JSON bool     `short:"j" name:"json" help:"Output result as JSON"`
 	Key  []string `short:"k" help:"Retrieve a key from a TOML entry (repeatable)"`
+	Raw  bool     `help:"Output the entire entry verbatim without parsing TOML"`
 }
 
 func (cmd *PickCmd) Run(config *Config) error {
-	// This command is a shortcut for "show --pick".
-	showCmd := &ShowCmd{Name: cmd.Name, JSON: cmd.JSON, Key: cmd.Key, Keys: false, Pick: true}
+	return cmd.toShow().Run(config)
+}
 
-	return showCmd.Run(config)
+// toShow builds the `show --pick` command that `pick` is a shortcut for.
+func (cmd *PickCmd) toShow() *ShowCmd {
+	return &ShowCmd{
+		Name: cmd.Name,
+		JSON: cmd.JSON,
+		Key:  cmd.Key,
+		Keys: false,
+		Pick: true,
+		Raw:  cmd.Raw,
+	}
 }
 
 // pushIdentitiesToAgent forwards fresh identities to a running agent so it
@@ -1417,6 +1460,34 @@ type ShowCmd struct {
 	Key  []string `short:"k" help:"Retrieve a key from a TOML entry (repeatable)"`
 	Keys bool     `short:"K" help:"List keys in a TOML entry"`
 	Pick bool     `short:"p" help:"Pick entry using fuzzy finder"`
+	Raw  bool     `help:"Output the entire entry verbatim without parsing TOML"`
+}
+
+// checkRawConflicts rejects output-mode flags that cannot be combined with
+// --raw, which prints the unparsed entry and therefore ignores keys entirely.
+func checkRawConflicts(raw, asJSON, keys bool, key []string) error {
+	if !raw {
+		return nil
+	}
+
+	conflicts := []string{}
+	if asJSON {
+		conflicts = append(conflicts, "--json")
+	}
+
+	if keys {
+		conflicts = append(conflicts, "--keys")
+	}
+
+	if len(key) > 0 {
+		conflicts = append(conflicts, "--key")
+	}
+
+	if len(conflicts) > 0 {
+		return fmt.Errorf("--raw cannot be combined with %s", strings.Join(conflicts, ", "))
+	}
+
+	return nil
 }
 
 func (cmd *ShowCmd) Run(config *Config) error {
@@ -1424,8 +1495,16 @@ func (cmd *ShowCmd) Run(config *Config) error {
 		printRepr(cmd)
 	}
 
+	if err := checkRawConflicts(cmd.Raw, cmd.JSON, cmd.Keys, cmd.Key); err != nil {
+		return err
+	}
+
 	if cmd.Keys && cmd.Name == "" && !cmd.Pick {
 		return errors.New("entry name required with --keys")
+	}
+
+	if cmd.Raw && cmd.Name == "" && !cmd.Pick {
+		return errors.New("entry name required with --raw")
 	}
 
 	if !cmd.Pick && cmd.Name == "" {
@@ -1449,6 +1528,25 @@ func (cmd *ShowCmd) Run(config *Config) error {
 
 	if !entryExists(config.Store, name) {
 		return fmt.Errorf("%w: %v", pago.ErrEntryNotFound, cmd.Name)
+	}
+
+	if cmd.Raw {
+		output, err := rawEntry(
+			config.AgentExecutable,
+			config.Expire.Duration(),
+			config.Memlock,
+			config.Socket,
+			config.Identities,
+			config.Store,
+			name,
+		)
+		if err != nil {
+			return err
+		}
+
+		fmt.Print(output)
+
+		return nil
 	}
 
 	output, err := cmd.fetchOutput(config, name)

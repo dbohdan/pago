@@ -67,6 +67,7 @@ for cmd in $clip_commands
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s c -l command -d "Command for copying text from stdin to clipboard" -r
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s k -l key -d "Retrieve a key from a TOML entry" -r
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s p -l pick -d "Pick entry using fuzzy finder"
+    complete -c pago -n "__fish_seen_subcommand_from $cmd" -l raw -d "Copy the entire entry verbatim without parsing TOML"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s t -l timeout -d "Clipboard timeout" -r
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(pago find)"
 end
@@ -128,6 +129,7 @@ complete -c pago -n __pago_no_subcommand -a pick -d "Show password for a picked 
 for cmd in $pick_commands
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s j -l json -d "Output result as JSON"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s k -l key -d "Retrieve a key from a TOML entry" -r
+    complete -c pago -n "__fish_seen_subcommand_from $cmd" -l raw -d "Output the entire entry verbatim without parsing TOML"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(pago find)"
 end
 
@@ -144,6 +146,7 @@ for cmd in $show_commands
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s k -l key -d "Retrieve a key from a TOML entry" -r
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s K -l keys -d "List keys in a TOML entry"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s p -l pick -d "Pick entry using fuzzy finder"
+    complete -c pago -n "__fish_seen_subcommand_from $cmd" -l raw -d "Output the entire entry verbatim without parsing TOML"
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -a "(pago find)"
 end
 

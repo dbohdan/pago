@@ -1663,7 +1663,7 @@ foo = "secret"
 		return "", nil
 	})
 	if err != nil {
-		t.Errorf("Command `show --key` failed: %v (%q)", err, buf)
+		t.Errorf("Command `show --key` failed: %v (%q)", err, buf.String())
 	}
 }
 
@@ -1762,7 +1762,7 @@ qux = {"key" = "value"}
 		return "", nil
 	})
 	if err != nil {
-		t.Errorf("Command `show --keys` failed: %v (%q)", err, buf)
+		t.Errorf("Command `show --keys` failed: %v (%q)", err, buf.String())
 	}
 }
 
@@ -1889,6 +1889,130 @@ func TestShowTree(t *testing.T) {
 	re := `^store\n├── bar\n├── baz\n└── foo$`
 	if matched, _ := regexp.MatchString(re, strings.TrimSpace(output)); !matched {
 		t.Errorf("Expected %q in output", re)
+	}
+}
+
+// runWithPassphrase runs pago with the master password supplied on fd 3, so
+// no TTY interaction is needed. Each invocation gets a fresh pipe.
+func runWithPassphrase(args ...string) (string, string, error) {
+	r, w, err := os.Pipe()
+	if err != nil {
+		return "", "", fmt.Errorf("failed to create pipe: %w", err)
+	}
+	defer r.Close()
+
+	go func() {
+		_, _ = w.Write([]byte(password + "\n"))
+		_ = w.Close()
+	}()
+
+	fullArgs := append([]string{"--passphrase-fd", "3"}, args...)
+	cmd := exec.Command(commandPago, fullArgs...)
+	cmd.ExtraFiles = []*os.File{r}
+
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+
+	err = cmd.Run()
+
+	return stdout.String(), stderr.String(), err
+}
+
+func TestShowRaw(t *testing.T) {
+	// The trailing newline is part of the stored plaintext. `show --raw` must
+	// reproduce the entry byte for byte, so we deliberately include one here.
+	const tomlEntry = "# TOML\n# A comment.\nuser = \"jdoe\"\npassword = \"hunter2\"\n"
+
+	_, err := withPagoDir(func(dataDir string) (string, error) {
+		cmd := exec.Command(commandPago, "--dir", dataDir, "--socket", "", "add", "toml", "--multiline")
+		cmd.Stdin = strings.NewReader(tomlEntry)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return string(out), fmt.Errorf("add toml failed: %w", err)
+		}
+
+		// A plain entry without a trailing newline: --raw must not add one.
+		cmd = exec.Command(commandPago, "--dir", dataDir, "--socket", "", "add", "plain", "--multiline", "--trim")
+		cmd.Stdin = strings.NewReader("hunter2\n")
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return string(out), fmt.Errorf("add plain failed: %w", err)
+		}
+
+		cases := []struct {
+			name    string
+			args    []string
+			want    string
+			wantErr bool
+		}{
+			{"show raw TOML", []string{"show", "--raw", "toml"}, tomlEntry, false},
+			{"show raw plain", []string{"show", "--raw", "plain"}, "hunter2", false},
+			{"raw with key", []string{"show", "--raw", "-k", "user", "toml"}, "", true},
+			{"raw with keys", []string{"show", "--raw", "-K", "toml"}, "", true},
+			{"raw with json", []string{"show", "--raw", "--json", "toml"}, "", true},
+			{"raw without name", []string{"show", "--raw"}, "", true},
+		}
+
+		for _, tc := range cases {
+			args := append([]string{"--dir", dataDir, "--socket", ""}, tc.args...)
+			stdout, stderr, runErr := runWithPassphrase(args...)
+
+			if (runErr != nil) != tc.wantErr {
+				return stdout + "\n" + stderr,
+					fmt.Errorf("%s: err = %v, wantErr = %v", tc.name, runErr, tc.wantErr)
+			}
+
+			if !tc.wantErr && stdout != tc.want {
+				return "", fmt.Errorf("%s: got %q, want %q", tc.name, stdout, tc.want)
+			}
+		}
+
+		return "", nil
+	})
+	if err != nil {
+		t.Errorf("Command `show --raw` failed: %v", err)
+	}
+}
+
+func TestClipRaw(t *testing.T) {
+	const tomlEntry = "# TOML\nuser = \"jdoe\"\npassword = \"hunter2\"\n"
+
+	_, err := withPagoDir(func(dataDir string) (string, error) {
+		cmd := exec.Command(commandPago, "--dir", dataDir, "--socket", "", "add", "toml", "--multiline")
+		cmd.Stdin = strings.NewReader(tomlEntry)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			return string(out), fmt.Errorf("add toml failed: %w", err)
+		}
+
+		clipFile := filepath.Join(dataDir, "clip.txt")
+
+		// `copyToClipboard` runs the command directly without a shell, so use a
+		// script to capture stdin rather than a shell redirect.
+		script := filepath.Join(dataDir, "clip.sh")
+		if err := os.WriteFile(script, []byte("#!/bin/sh\ncat > \"$1\"\n"), 0o700); err != nil {
+			return "", fmt.Errorf("failed to write clipboard script: %w", err)
+		}
+
+		_, stderr, runErr := runWithPassphrase(
+			"--dir", dataDir, "--socket", "",
+			"clip", "--raw", "--command", script+" "+clipFile, "--timeout", "0", "toml",
+		)
+		if runErr != nil {
+			return stderr, fmt.Errorf("clip --raw failed: %w", runErr)
+		}
+
+		got, err := os.ReadFile(clipFile)
+		if err != nil {
+			return "", fmt.Errorf("failed to read clipboard output: %w", err)
+		}
+
+		if string(got) != tomlEntry {
+			return "", fmt.Errorf("clip --raw: got %q, want %q", string(got), tomlEntry)
+		}
+
+		return "", nil
+	})
+	if err != nil {
+		t.Errorf("Command `clip --raw` failed: %v", err)
 	}
 }
 

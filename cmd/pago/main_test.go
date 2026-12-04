@@ -45,6 +45,61 @@ func TestValidateEntryContent(t *testing.T) {
 	}
 }
 
+func TestPickToShow(t *testing.T) {
+	t.Parallel()
+
+	pick := &PickCmd{Name: "foo", JSON: true, Key: []string{"a"}, Raw: true}
+	show := pick.toShow()
+
+	if show.Name != pick.Name || !show.JSON || !show.Pick || show.Keys {
+		t.Errorf("toShow() did not forward fields: %+v", show)
+	}
+
+	if len(show.Key) != 1 || show.Key[0] != "a" {
+		t.Errorf("toShow() did not forward Key: %+v", show.Key)
+	}
+
+	if !show.Raw {
+		t.Errorf("toShow() did not forward Raw: %+v", show)
+	}
+}
+
+func TestCheckRawConflicts(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name    string
+		raw     bool
+		json    bool
+		keys    bool
+		key     []string
+		wantErr bool
+	}{
+		{"no flags", false, false, false, nil, false},
+		{"raw alone", true, false, false, nil, false},
+		{"non-raw with other flags", false, true, true, []string{"a"}, false},
+		{"raw with json", true, true, false, nil, true},
+		{"raw with keys", true, false, true, nil, true},
+		{"raw with key", true, false, false, []string{"a"}, true},
+		{"raw with all", true, true, true, []string{"a"}, true},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+
+			err := checkRawConflicts(c.raw, c.json, c.keys, c.key)
+			if (err != nil) != c.wantErr {
+				t.Errorf("checkRawConflicts(): err = %v, wantErr = %v", err, c.wantErr)
+			}
+
+			if c.wantErr && err != nil && !strings.Contains(err.Error(), "--raw cannot be combined with") {
+				t.Errorf("expected conflict error, got %q", err.Error())
+			}
+		})
+	}
+}
+
 func TestCopyToClipboard(t *testing.T) {
 	t.Parallel()
 
