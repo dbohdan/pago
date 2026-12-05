@@ -469,9 +469,9 @@ pago agent stop
 pago-agent defaults to [locking the process memory](https://pubs.opengroup.org/onlinepubs/9699919799/functions/mlockall.html) to prevent secrets from being written to swap.
 Secrets could be recovered from unencrypted swap that was not erased at system shutdown.
 
-`mlockall(2)` locks the process's entire address space, including the Go runtime's reserved heap arenas, so a locked pago-agent is resident at up to 100 MiB even though its live heap is only a few MiB.
-With `PAGO_MEMLOCK=0` or `--no-memlock`, the agent idles at around 5 MiB.
-Most operating systems do not allow a process to lock 100 MiB of memory by default.
+Whether it locks its memory or not, pago-agent on Linux uses only a few megabytes thanks to [`MCL_ONFAULT`](https://lwn.net/Articles/650538/).
+On Free/Net/OpenBSD and macOS, pago-agent uses up to 100 MiB with locked memory and up to 10 MiB without.
+Most operating systems do not allow a process to lock that much memory by default.
 Additionally, on Free/Net/OpenBSD, the agent apparently needs the limit on locked memory to exceed its virtual memory even though only around 100 MiB is reserved.
 The amount of virtual memory can exceed 1 GiB.
 (You do not lose 1 GiB of memory.)
