@@ -1556,23 +1556,6 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 		fmt.Fprintf(os.Stderr, "Updated identities file.\n")
 	}
 
-	// Synchronize the running agent with the complete identity set before any
-	// hybrid ciphertext is published. This runs on every reconcile, including a
-	// no-op, so a re-run heals a stale agent. pushIdentitiesToAgent treats an
-	// unreachable socket as success (no agent running); a reachable but unhealthy
-	// agent is a documented pre-existing limitation.
-	agentSynced, err := pushIdentitiesToAgent(config.Socket, combinedIdentities)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "The password store was migrated on disk, but the running agent may still use the old keys.\n")
-		fmt.Fprintf(os.Stderr, "Re-run `pago migrate` to retry. The next run will not generate another key.\n")
-
-		return fmt.Errorf("%w: failed to update the running agent: %w", pago.ErrAgent, err)
-	}
-
-	if agentSynced {
-		fmt.Fprintf(os.Stderr, "Updated running agent identities.\n")
-	}
-
 	// Publish: replace the recipients file only when a new key was generated.
 	if replaceRecipients {
 		recipientLines := make([]string, 0, len(recipients))
@@ -1601,6 +1584,21 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 
 	if len(staged) > 0 {
 		fmt.Fprintf(os.Stderr, "Re-encrypted %d %s.\n", len(staged), englishPlural("entry", "entries", len(staged)))
+	}
+
+	// Synchronize the running agent with the complete identity set. This runs
+	// after all on-disk writes so that a failed agent push does not leave the
+	// store in a partially migrated state. A re-run heals a stale agent without
+	// generating another key. pushIdentitiesToAgent treats an unreachable socket
+	// as success (no agent running).
+	agentSynced, err := pushIdentitiesToAgent(config.Socket, combinedIdentities)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "Warning: the password store was migrated on disk, but the running agent may still use the old keys.\n")
+		fmt.Fprintf(os.Stderr, "Re-run `pago migrate` to retry. The next run will not generate another key.\n")
+	}
+
+	if agentSynced {
+		fmt.Fprintf(os.Stderr, "Updated running agent identities.\n")
 	}
 
 	// Reconcile Git on every run so a failed commit from an earlier run is
