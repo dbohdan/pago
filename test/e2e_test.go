@@ -20,11 +20,14 @@ import (
 
 	"dbohdan.com/pago"
 	"dbohdan.com/pago/crypto"
+	"dbohdan.com/pago/git"
 	"dbohdan.com/pago/tree"
 
 	"filippo.io/age"
 	"filippo.io/age/armor"
 	expect "github.com/Netflix/go-expect"
+	gogit "github.com/go-git/go-git/v5"
+	"github.com/go-git/go-git/v5/plumbing/object"
 )
 
 const (
@@ -1901,6 +1904,11 @@ func runWithPassphrase(args ...string) (string, string, error) {
 // runWithPassphraseValue is runWithPassphrase with an explicit passphrase,
 // allowing tests to supply a wrong password.
 func runWithPassphraseValue(passphrase string, args ...string) (string, string, error) {
+	return runWithPassphraseEnv(nil, passphrase, args...)
+}
+
+// runWithPassphraseEnv is runWithPassphraseValue with extra environment entries.
+func runWithPassphraseEnv(env []string, passphrase string, args ...string) (string, string, error) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		return "", "", fmt.Errorf("failed to create pipe: %w", err)
@@ -1914,6 +1922,7 @@ func runWithPassphraseValue(passphrase string, args ...string) (string, string, 
 
 	fullArgs := append([]string{"--passphrase-fd", "3"}, args...)
 	cmd := exec.Command(commandPago, fullArgs...)
+	cmd.Env = append(os.Environ(), env...)
 	cmd.ExtraFiles = []*os.File{r}
 
 	var stdout, stderr bytes.Buffer
@@ -2522,7 +2531,7 @@ func TestMigrateAlreadyHybridNoOp(t *testing.T) {
 	if runErr != nil {
 		t.Fatalf("migrate --force on an already-hybrid store failed: %v\n%s", runErr, stderr)
 	}
-	if !strings.Contains(stderr, "Store is already migrated") {
+	if !strings.Contains(stderr, "Store is up to date.") {
 		t.Errorf("expected no-op diagnostic, got %q", stderr)
 	}
 
@@ -2600,7 +2609,7 @@ func TestMigrateClassicRecipientsHybridIdentity(t *testing.T) {
 	if runErr != nil {
 		t.Fatalf("migrate --force failed: %v\n%s", runErr, stderr)
 	}
-	if strings.Contains(stderr, "Store is already migrated") {
+	if strings.Contains(stderr, "Store is up to date.") || strings.Contains(stderr, "Store is already migrated") {
 		t.Error("migrate incorrectly reported a classic-recipient store as already migrated")
 	}
 
@@ -2692,6 +2701,150 @@ func TestMigrateCancel(t *testing.T) {
 
 	if err := cmd.Wait(); err != nil {
 		t.Fatalf("migrate failed after cancellation: %v", err)
+	}
+
+	requireUnchanged(t, before, fixture.files())
+}
+
+// gitCommitCount returns the number of commits reachable from HEAD in a repo.
+func gitCommitCount(t *testing.T, repoDir string) int {
+	t.Helper()
+
+	repo, err := gogit.PlainOpen(repoDir)
+	if err != nil {
+		t.Fatalf("failed to open Git repository: %v", err)
+	}
+
+	iter, err := repo.Log(&gogit.LogOptions{}) //nolint:exhaustruct
+	if err != nil {
+		t.Fatalf("failed to read Git log: %v", err)
+	}
+	defer iter.Close()
+
+	count := 0
+	err = iter.ForEach(func(*object.Commit) error {
+		count++
+
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("failed to iterate Git log: %v", err)
+	}
+
+	return count
+}
+
+// initMigrateGitRepo initializes a Git repository in the store and makes an
+// initial commit containing the recipients file and every entry.
+func initMigrateGitRepo(t *testing.T, fixture migrateFixture) {
+	t.Helper()
+
+	storeDir := filepath.Join(fixture.dir, "store")
+	if err := git.InitRepo(storeDir); err != nil {
+		t.Fatalf("failed to init Git repo: %v", err)
+	}
+
+	files := []string{filepath.Join(storeDir, ".age-recipients")}
+	entries, err := pago.ListFiles(storeDir, pago.EntryFilter(storeDir, nil))
+	if err != nil {
+		t.Fatalf("failed to list entries: %v", err)
+	}
+	for _, entry := range entries {
+		path, err := pago.EntryFile(storeDir, entry)
+		if err != nil {
+			t.Fatalf("failed to get path for %q: %v", entry, err)
+		}
+		files = append(files, path)
+	}
+
+	if err := git.Commit(storeDir, "pago", "pago@localhost", "initial", files); err != nil {
+		t.Fatalf("failed to make initial commit: %v", err)
+	}
+}
+
+// TestMigrateNoOpReconcilesGit is the regression test for issue 4: an
+// already-migrated store with uncommitted migration changes must still have
+// them committed by `migrate`, and a clean no-op must not create an empty
+// commit. The old early return skipped Git entirely on such a store.
+func TestMigrateNoOpReconcilesGit(t *testing.T) {
+	hybrid, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatalf("failed to generate hybrid identity: %v", err)
+	}
+
+	fixture := makeMigrateFixture(
+		t,
+		[]age.Identity{hybrid},
+		[]age.Recipient{hybrid.Recipient()},
+		hybrid.Recipient(),
+	)
+	initMigrateGitRepo(t, fixture)
+
+	storeDir := filepath.Join(fixture.dir, "store")
+	recipientsPath := filepath.Join(storeDir, ".age-recipients")
+
+	// Simulate a Git commit that failed during an earlier migration: leave an
+	// uncommitted change to a migration-owned file.
+	changed, err := os.ReadFile(recipientsPath)
+	if err != nil {
+		t.Fatalf("failed to read recipients: %v", err)
+	}
+	if err := os.WriteFile(recipientsPath, append(changed, []byte("# pending\n")...), pago.FilePerms); err != nil {
+		t.Fatalf("failed to dirty recipients: %v", err)
+	}
+
+	before := gitCommitCount(t, storeDir)
+
+	env := []string{"PAGO_GIT=1", "GIT_AUTHOR_NAME=pago", "GIT_AUTHOR_EMAIL=pago@localhost"}
+	args := []string{"--dir", fixture.dir, "--socket", "", "migrate", "--force"}
+	_, stderr, runErr := runWithPassphraseEnv(env, password, args...)
+	if runErr != nil {
+		t.Fatalf("migrate --force failed: %v\n%s", runErr, stderr)
+	}
+
+	after := gitCommitCount(t, storeDir)
+	if after != before+1 {
+		t.Errorf("expected one reconcile commit, got %d new commits", after-before)
+	}
+
+	// A second clean no-op must not add another commit (ErrEmptyCommit is
+	// swallowed) and must exit successfully.
+	_, stderr, runErr = runWithPassphraseEnv(env, password, args...)
+	if runErr != nil {
+		t.Fatalf("clean no-op migrate failed: %v\n%s", runErr, stderr)
+	}
+	if !strings.Contains(stderr, "Store is up to date.") {
+		t.Errorf("expected no-op diagnostic, got %q", stderr)
+	}
+	if got := gitCommitCount(t, storeDir); got != after {
+		t.Errorf("clean no-op created an extra commit: %d -> %d", after, got)
+	}
+}
+
+// TestMigrateIdempotentEntries verifies the reconcile's per-entry skip: a
+// second migration of an already-migrated store must not rewrite any entry
+// file (the ciphertext bytes stay identical).
+func TestMigrateIdempotentEntries(t *testing.T) {
+	classic, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("failed to generate X25519 identity: %v", err)
+	}
+
+	fixture := makeMigrateFixture(
+		t,
+		[]age.Identity{classic},
+		[]age.Recipient{classic.Recipient()},
+		classic.Recipient(),
+	)
+
+	if _, stderr, err := runWithPassphrase(fixture.migrateArgs("--force")...); err != nil {
+		t.Fatalf("first migrate failed: %v\n%s", err, stderr)
+	}
+
+	before := fixture.files()
+
+	if _, stderr, err := runWithPassphrase(fixture.migrateArgs("--force")...); err != nil {
+		t.Fatalf("second migrate failed: %v\n%s", err, stderr)
 	}
 
 	requireUnchanged(t, before, fixture.files())

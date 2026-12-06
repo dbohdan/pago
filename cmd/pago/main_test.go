@@ -21,9 +21,16 @@ var errClipboardTest = errors.New("test clipboard error")
 func encryptForTest(t *testing.T, recipient age.Recipient, plaintext string) []byte {
 	t.Helper()
 
+	return encryptForTestRecipients(t, plaintext, recipient)
+}
+
+// encryptForTestRecipients armors and encrypts plaintext to multiple recipients.
+func encryptForTestRecipients(t *testing.T, plaintext string, recipients ...age.Recipient) []byte {
+	t.Helper()
+
 	var buf bytes.Buffer
 	armorWriter := armor.NewWriter(&buf)
-	w, err := age.Encrypt(armorWriter, recipient)
+	w, err := age.Encrypt(armorWriter, recipients...)
 	if err != nil {
 		t.Fatalf("failed to create encryptor: %v", err)
 	}
@@ -38,6 +45,41 @@ func encryptForTest(t *testing.T, recipient age.Recipient, plaintext string) []b
 	}
 
 	return buf.Bytes()
+}
+
+func TestEntryIsHybridOnly(t *testing.T) {
+	t.Parallel()
+
+	hybrid, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatalf("failed to generate hybrid identity: %v", err)
+	}
+	classic, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("failed to generate X25519 identity: %v", err)
+	}
+
+	cases := []struct {
+		name string
+		data []byte
+		want bool
+	}{
+		{"hybrid only", encryptForTest(t, hybrid.Recipient(), "secret"), true},
+		{"classic only", encryptForTest(t, classic.Recipient(), "secret"), false},
+		{"two classic", encryptForTestRecipients(t, "secret", classic.Recipient(), classic.Recipient()), false},
+		{"not an age file", []byte("garbage"), false},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+
+			got := entryIsHybridOnly(c.data)
+			if got != c.want {
+				t.Errorf("entryIsHybridOnly() = %v, want %v", got, c.want)
+			}
+		})
+	}
 }
 
 func TestVerifyStagedEntries(t *testing.T) {
