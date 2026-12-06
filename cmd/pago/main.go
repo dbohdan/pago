@@ -349,6 +349,24 @@ func englishPlural(singular, plural string, count int) string {
 	return plural
 }
 
+const (
+	abbreviateKeyThreshold = 80
+	abbreviateKeyPrefix    = 14
+	abbreviateKeySuffix    = 7
+)
+
+// abbreviateKey shortens a long key for display by keeping a fixed prefix and
+// suffix and replacing the middle with a single Unicode ellipsis. Short keys
+// are returned unchanged.
+func abbreviateKey(key string) string {
+	runes := []rune(key)
+	if len(runes) <= abbreviateKeyThreshold {
+		return key
+	}
+
+	return string(runes[:abbreviateKeyPrefix]) + "…" + string(runes[len(runes)-abbreviateKeySuffix:])
+}
+
 // decryptEntry decrypts a password entry, using the agent if available and configured.
 func decryptEntry(agentExecutable string, agentExpire time.Duration, agentMemlock bool, agentSocket, identities, passwordStore, name string) (string, error) {
 	if agentSocket == "" {
@@ -1352,9 +1370,9 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 			var recipientStr string
 			switch v := id.(type) {
 			case *age.X25519Identity:
-				recipientStr = v.Recipient().String()
+				recipientStr = abbreviateKey(v.Recipient().String())
 			case *age.HybridIdentity:
-				recipientStr = v.Recipient().String()
+				recipientStr = abbreviateKey(v.Recipient().String())
 			default:
 				// Recipient not displayed for this identity type.
 				fmt.Fprintf(os.Stderr, "  %d. %s (recipient not displayed)\n", i+1, typeName)
@@ -1409,7 +1427,7 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 			return fmt.Errorf("failed to generate hybrid identity: %w", err)
 		}
 
-		fmt.Fprintf(os.Stderr, "Generated new hybrid identity: %s\n", newID.Recipient().String())
+		fmt.Fprintf(os.Stderr, "Generated new hybrid identity: %s\n", abbreviateKey(newID.Recipient().String()))
 
 		recipients = []age.Recipient{newID.Recipient()}
 		verifyIDs = []age.Identity{newID}

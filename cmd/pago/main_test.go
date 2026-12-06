@@ -17,6 +17,62 @@ import (
 
 var errClipboardTest = errors.New("test clipboard error")
 
+func TestAbbreviateKey(t *testing.T) {
+	t.Parallel()
+
+	cases := []struct {
+		name string
+		key  string
+		want string
+	}{
+		{"empty", "", ""},
+		{"short key unchanged", "age1" + strings.Repeat("a", 58), "age1" + strings.Repeat("a", 58)},
+		{"exactly at threshold unchanged", strings.Repeat("a", abbreviateKeyThreshold), strings.Repeat("a", abbreviateKeyThreshold)},
+		{"long key abbreviated",
+			strings.Repeat("a", abbreviateKeyPrefix) + strings.Repeat("b", 100) + strings.Repeat("c", abbreviateKeySuffix),
+			strings.Repeat("a", abbreviateKeyPrefix) + "…" + strings.Repeat("c", abbreviateKeySuffix)},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			t.Parallel()
+
+			if got := abbreviateKey(c.key); got != c.want {
+				t.Errorf("abbreviateKey() = %q, want %q", got, c.want)
+			}
+		})
+	}
+}
+
+func TestAbbreviateKeyRealRecipient(t *testing.T) {
+	t.Parallel()
+
+	hybrid, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatalf("failed to generate hybrid identity: %v", err)
+	}
+	full := hybrid.Recipient().String()
+	short := abbreviateKey(full)
+
+	if !strings.HasPrefix(short, "age1pq1") {
+		t.Errorf("abbreviated hybrid key lost its prefix: %q", short)
+	}
+	if !strings.Contains(short, "…") {
+		t.Errorf("abbreviated hybrid key has no ellipsis: %q", short)
+	}
+	if len([]rune(short)) != abbreviateKeyPrefix+1+abbreviateKeySuffix {
+		t.Errorf("abbreviated hybrid key has unexpected length %d: %q", len([]rune(short)), short)
+	}
+
+	classic, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("failed to generate X25519 identity: %v", err)
+	}
+	if got := abbreviateKey(classic.Recipient().String()); got != classic.Recipient().String() {
+		t.Errorf("short X25519 key should be unchanged, got %q", got)
+	}
+}
+
 // encryptForTest armors and encrypts plaintext to a single recipient.
 func encryptForTest(t *testing.T, recipient age.Recipient, plaintext string) []byte {
 	t.Helper()
