@@ -1177,12 +1177,12 @@ func rewriteIdentities(dataDir, masterPassword string, extra age.Identity) error
 		return fmt.Errorf("failed to read identities: %w", err)
 	}
 
-	x25519, ok := extra.(*age.X25519Identity)
+	hybrid, ok := extra.(*age.HybridIdentity)
 	if !ok {
-		return fmt.Errorf("expected *age.X25519Identity, got %T", extra)
+		return fmt.Errorf("expected *age.HybridIdentity, got %T", extra)
 	}
 
-	combined := strings.TrimRight(string(existing), "\n") + "\n" + x25519.String() + "\n"
+	combined := strings.TrimRight(string(existing), "\n") + "\n" + hybrid.String() + "\n"
 
 	recipient, err := age.NewScryptRecipient(masterPassword)
 	if err != nil {
@@ -1275,7 +1275,7 @@ func TestRekeyUpdatesAgent(t *testing.T) {
 
 		// Add a second identity Y to the encrypted identities file and to the
 		// recipients. From this point on the agent's cache is stale.
-		newIdentity, err := age.GenerateX25519Identity()
+		newIdentity, err := age.GenerateHybridIdentity()
 		if err != nil {
 			return "", fmt.Errorf("failed to generate identity: %w", err)
 		}
@@ -2085,5 +2085,233 @@ func TestAgentStartPingStop(t *testing.T) {
 
 	if err != nil {
 		t.Errorf("Agent test failed: %v", err)
+	}
+}
+
+// TestMigrateX25519ToHybrid verifies the migration path from a legacy X25519
+// store to hybrid PQ keys. It creates a genuine legacy store, adds entries
+// with known contents, migrates to hybrid, and verifies that:
+// 1. The mixed identity set (X25519 + hybrid) can decrypt old entries.
+// 2. After rekey, entries are encrypted to the hybrid recipient only.
+// 3. The new hybrid identity can decrypt the migrated entries.
+// 4. The old X25519 identity alone cannot decrypt the migrated entries.
+func TestMigrateX25519ToHybrid(t *testing.T) {
+	tempDir, err := os.MkdirTemp("", "pago-migrate-test-")
+	if err != nil {
+		t.Fatalf("failed to create temp dir: %v", err)
+	}
+	defer os.RemoveAll(tempDir)
+	os.Chmod(tempDir, 0700)
+
+	// Step 1: Manually create a legacy X25519 store.
+	x25519ID, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("failed to generate X25519 identity: %v", err)
+	}
+
+	scryptID, err := age.NewScryptIdentity(password)
+	if err != nil {
+		t.Fatalf("failed to create scrypt identity: %v", err)
+	}
+
+	scryptRecip, err := age.NewScryptRecipient(password)
+	if err != nil {
+		t.Fatalf("failed to create scrypt recipient: %v", err)
+	}
+
+	// Write the identities file (encrypted with password).
+	var identBuf bytes.Buffer
+	armorWriter := armor.NewWriter(&identBuf)
+	w, err := age.Encrypt(armorWriter, scryptRecip)
+	if err != nil {
+		t.Fatalf("failed to create encryptor: %v", err)
+	}
+	if _, err := w.Write([]byte(x25519ID.String() + "\n")); err != nil {
+		t.Fatalf("failed to write identity: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("failed to close writer: %v", err)
+	}
+	if err := armorWriter.Close(); err != nil {
+		t.Fatalf("failed to close armor writer: %v", err)
+	}
+
+	identitiesPath := filepath.Join(tempDir, "identities")
+	if err := os.WriteFile(identitiesPath, identBuf.Bytes(), 0600); err != nil {
+		t.Fatalf("failed to write identities: %v", err)
+	}
+
+	// Write the recipients file (X25519 only).
+	storeDir := filepath.Join(tempDir, "store")
+	if err := os.MkdirAll(storeDir, 0700); err != nil {
+		t.Fatalf("failed to create store dir: %v", err)
+	}
+
+	recipientsPath := filepath.Join(storeDir, ".age-recipients")
+	if err := os.WriteFile(recipientsPath, []byte(x25519ID.Recipient().String()+"\n"), 0600); err != nil {
+		t.Fatalf("failed to write recipients: %v", err)
+	}
+
+	// Step 2: Add entries with known contents using the X25519 store.
+	testPassword := "my-secret-password-12345"
+	entryName := "test-entry"
+	entryPath := filepath.Join(storeDir, entryName+".age")
+
+	// Encrypt the test password with the X25519 recipient.
+	var entryBuf bytes.Buffer
+	entryArmorWriter := armor.NewWriter(&entryBuf)
+	entryWriter, err := age.Encrypt(entryArmorWriter, x25519ID.Recipient())
+	if err != nil {
+		t.Fatalf("failed to create entry encryptor: %v", err)
+	}
+	if _, err := entryWriter.Write([]byte(testPassword)); err != nil {
+		t.Fatalf("failed to write entry: %v", err)
+	}
+	if err := entryWriter.Close(); err != nil {
+		t.Fatalf("failed to close entry writer: %v", err)
+	}
+	if err := entryArmorWriter.Close(); err != nil {
+		t.Fatalf("failed to close entry armor writer: %v", err)
+	}
+
+	if err := os.WriteFile(entryPath, entryBuf.Bytes(), 0600); err != nil {
+		t.Fatalf("failed to write entry: %v", err)
+	}
+
+	// Step 3: Verify we can decrypt with the X25519 identity.
+	encryptedData, err := os.ReadFile(entryPath)
+	if err != nil {
+		t.Fatalf("failed to read entry: %v", err)
+	}
+
+	r, err := crypto.WrapDecrypt(bytes.NewReader(encryptedData), x25519ID)
+	if err != nil {
+		t.Fatalf("failed to decrypt with X25519: %v", err)
+	}
+
+	decrypted, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("failed to read decrypted: %v", err)
+	}
+
+	if string(decrypted) != testPassword {
+		t.Fatalf("decrypted password mismatch: got %q, want %q", string(decrypted), testPassword)
+	}
+
+	// Step 4: Generate a hybrid identity and add it to the identities file.
+	hybridID, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatalf("failed to generate hybrid identity: %v", err)
+	}
+
+	// Decrypt the identities file.
+	encryptedIdentities, err := os.ReadFile(identitiesPath)
+	if err != nil {
+		t.Fatalf("failed to read identities: %v", err)
+	}
+
+	r, err = crypto.WrapDecrypt(bytes.NewReader(encryptedIdentities), scryptID)
+	if err != nil {
+		t.Fatalf("failed to decrypt identities: %v", err)
+	}
+
+	existingIdentities, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("failed to read identities: %v", err)
+	}
+
+	// Add the hybrid identity, keeping the X25519 identity.
+	combinedIdentities := strings.TrimRight(string(existingIdentities), "\n") + "\n" + hybridID.String() + "\n"
+
+	var newIdentitiesBuf bytes.Buffer
+	newArmorWriter := armor.NewWriter(&newIdentitiesBuf)
+	newWriter, err := age.Encrypt(newArmorWriter, scryptRecip)
+	if err != nil {
+		t.Fatalf("failed to create identities encryptor: %v", err)
+	}
+	if _, err := newWriter.Write([]byte(combinedIdentities)); err != nil {
+		t.Fatalf("failed to write identities: %v", err)
+	}
+	if err := newWriter.Close(); err != nil {
+		t.Fatalf("failed to close identities writer: %v", err)
+	}
+	if err := newArmorWriter.Close(); err != nil {
+		t.Fatalf("failed to close identities armor writer: %v", err)
+	}
+
+	if err := os.WriteFile(identitiesPath, newIdentitiesBuf.Bytes(), 0600); err != nil {
+		t.Fatalf("failed to write updated identities: %v", err)
+	}
+
+	// Step 5: REPLACE the recipients file with the hybrid recipient only.
+	if err := os.WriteFile(recipientsPath, []byte(hybridID.Recipient().String()+"\n"), 0600); err != nil {
+		t.Fatalf("failed to write recipients: %v", err)
+	}
+
+	// Step 6: Rekey using the pago CLI.
+	socketPath := filepath.Join(tempDir, "agent.sock")
+	rekeyConsole, err := expect.NewConsole()
+	if err != nil {
+		t.Fatalf("failed to create console: %v", err)
+	}
+	defer rekeyConsole.Close()
+
+	rekeyCmd := exec.Command(commandPago, "--dir", tempDir, "--socket", socketPath, "--no-git", "rekey")
+	rekeyCmd.Stdin = rekeyConsole.Tty()
+	rekeyCmd.Stdout = rekeyConsole.Tty()
+	rekeyCmd.Stderr = rekeyConsole.Tty()
+
+	if err := rekeyCmd.Start(); err != nil {
+		t.Fatalf("failed to start rekey: %v", err)
+	}
+
+	_, _ = rekeyConsole.ExpectString("Enter password")
+	_, _ = rekeyConsole.SendLine(password)
+
+	if err := rekeyCmd.Wait(); err != nil {
+		t.Fatalf("rekey failed: %v", err)
+	}
+
+	// Step 7: Verify the entry was re-encrypted and can be decrypted with the hybrid identity.
+	encryptedData, err = os.ReadFile(entryPath)
+	if err != nil {
+		t.Fatalf("failed to read entry after rekey: %v", err)
+	}
+
+	// Decrypt with the hybrid identity.
+	r, err = crypto.WrapDecrypt(bytes.NewReader(encryptedData), hybridID)
+	if err != nil {
+		t.Fatalf("failed to decrypt with hybrid identity: %v", err)
+	}
+
+	decrypted, err = io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("failed to read decrypted: %v", err)
+	}
+
+	if string(decrypted) != testPassword {
+		t.Fatalf("decrypted password mismatch after migration: got %q, want %q", string(decrypted), testPassword)
+	}
+
+	// Step 8: Verify the old X25519 identity alone CANNOT decrypt the migrated entry.
+	_, err = crypto.WrapDecrypt(bytes.NewReader(encryptedData), x25519ID)
+	if err == nil {
+		t.Fatal("expected X25519 identity to fail decrypting migrated entry, but it succeeded")
+	}
+
+	// Step 9: Verify the mixed identity set (X25519 + hybrid) can still decrypt.
+	mixedIDs := []age.Identity{x25519ID, hybridID}
+	r, err = crypto.WrapDecrypt(bytes.NewReader(encryptedData), mixedIDs...)
+	if err != nil {
+		t.Fatalf("failed to decrypt with mixed identities: %v", err)
+	}
+
+	decrypted, err = io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("failed to read decrypted: %v", err)
+	}
+
+	if string(decrypted) != testPassword {
+		t.Fatalf("decrypted password mismatch with mixed identities: got %q, want %q", string(decrypted), testPassword)
 	}
 }

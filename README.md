@@ -49,6 +49,22 @@ Without the agent, the attacker can wait for you to enter the master password an
 pago tries to defend against other users on a shared system.
 The data directory, the agent socket, and the directory that contains the socket are created with permissions that deny access to anyone but you.
 
+## Post-quantum security
+
+pago uses [age](https://age-encryption.org/)'s hybrid post-quantum key format (`age1pq1...` and `AGE-SECRET-KEY-PQ-1...`), which combines ML-KEM-768 with X25519.
+This protects against quantum computers that could break classical elliptic curve cryptography.
+
+New stores created with `pago init` use hybrid PQ keys by default.
+Existing stores using legacy X25519 keys (`age1...` without the second `1`) can still be used, but should be migrated to PQ keys as soon as possible.
+See the [age post-quantum warning](https://age-encryption.org/pq-warning) for details on the migration process.
+
+To migrate an existing store, generate a hybrid identity, add it to your identities file (keeping the old X25519 identity so you can still decrypt old entries), **replace** the recipients file with the hybrid recipient only, then run `pago rekey`.
+Do not mix legacy and hybrid recipients in the same file: age rejects mixed recipient sets because the file would be vulnerable to quantum computers.
+
+**Important:** Rekeying current files does not protect old ciphertext. Previous X25519-encrypted entries remain in Git history, repository clones, backups, and filesystem snapshots.
+If a password was not changed, a future attacker capable of breaking X25519 may be able to recover that same password from an old commit, even though the current entry is hybrid-encrypted.
+For users concerned about this threat model, migration may also require rotating the affected secrets or rewriting repository history.
+
 ## Motivation and alternatives
 
 My primary password manager is [KeePassXC](https://github.com/keepassxreboot/keepassxc).
@@ -124,7 +140,8 @@ You may wish to work with secrets in memory or on an encrypted disk.
 On Linux with glibc, you typically have `/dev/shm/` available as temporary in-memory storage.
 
 1. Add your SSH _public_ key to `.age-recipients`.
-You can have multiple recipients.
+You can have multiple recipients, but all recipients must be of the same type: either all classic (X25519 or SSH) or all post-quantum (hybrid).
+Mixing classic and post-quantum recipients is not allowed because age rejects such sets.
 
 ```shell
 # Repeat for every SSH public key.

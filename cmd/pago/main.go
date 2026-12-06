@@ -1012,7 +1012,9 @@ func (cmd *InitCmd) Run(config *Config) error {
 		return errors.New("recipients file already exists")
 	}
 
-	identity, err := age.GenerateX25519Identity()
+	// Generate a hybrid post-quantum identity (ML-KEM-768 + X25519) by default.
+	// This is the recommended key type per the age post-quantum warning.
+	identity, err := age.GenerateHybridIdentity()
 	if err != nil {
 		return fmt.Errorf("failed to generate identity: %w", err)
 	}

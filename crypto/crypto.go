@@ -23,7 +23,7 @@ import (
 )
 
 // ParseRecipients parses the entire text of an recipients file,
-// supporting both X25519 and SSH public key formats.
+// supporting X25519, hybrid post-quantum, and SSH public key formats.
 func ParseRecipients(contents string) ([]age.Recipient, error) {
 	lines := strings.Split(contents, "\n")
 	recips := make([]age.Recipient, 0, len(lines))
@@ -37,13 +37,18 @@ func ParseRecipients(contents string) ([]age.Recipient, error) {
 		var recipient age.Recipient
 		var err error
 
-		// First, try to parse as an X25519 recipient.
+		// Try X25519, then hybrid PQ, then SSH.
 		recipient, err = age.ParseX25519Recipient(line)
 		if err != nil {
-			// If that fails, try parsing as an SSH public key.
-			recipient, err = agessh.ParseRecipient(line)
+			x25519Err := err
+			recipient, err = age.ParseHybridRecipient(line)
 			if err != nil {
-				return nil, fmt.Errorf("invalid recipient: %w", err)
+				hybridErr := err
+				recipient, err = agessh.ParseRecipient(line)
+				if err != nil {
+					// Join all errors to give better diagnostics.
+					return nil, fmt.Errorf("invalid recipient: %w", errors.Join(x25519Err, hybridErr, err))
+				}
 			}
 		}
 
@@ -131,7 +136,8 @@ func WrapDecrypt(r io.Reader, identities ...age.Identity) (io.Reader, error) {
 }
 
 // ParseIdentities parses a string containing age identities and/or SSH private keys.
-// It supports both native age X25519 identities and PEM-encoded SSH private keys.
+// It supports native age X25519 and hybrid post-quantum identities, as well as
+// PEM-encoded SSH private keys.
 func ParseIdentities(identityData string) ([]age.Identity, error) {
 	lines := strings.Split(identityData, "\n")
 	allIdentities := make([]age.Identity, 0, len(lines))
@@ -176,9 +182,18 @@ func ParseIdentities(identityData string) ([]age.Identity, error) {
 		}
 
 		// If it's not a PEM block, it must be a native age identity.
-		id, err := age.ParseX25519Identity(trimmedLine)
-		if err != nil {
-			return nil, fmt.Errorf("invalid identity: %w", err)
+		// Try X25519 first, then hybrid PQ.
+		var id age.Identity
+		x25519ID, x25519Err := age.ParseX25519Identity(trimmedLine)
+		if x25519Err == nil {
+			id = x25519ID
+		} else {
+			hybridID, hybridErr := age.ParseHybridIdentity(trimmedLine)
+			if hybridErr != nil {
+				// Join both errors to give better diagnostics for malformed keys.
+				return nil, fmt.Errorf("invalid identity: %w", errors.Join(x25519Err, hybridErr))
+			}
+			id = hybridID
 		}
 
 		allIdentities = append(allIdentities, id)
