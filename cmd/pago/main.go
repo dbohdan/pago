@@ -1262,6 +1262,32 @@ func decryptAll(r io.Reader, identities ...age.Identity) ([]byte, error) {
 	return content, nil
 }
 
+// stagedEntry holds an entry's decrypted plaintext and its re-encrypted
+// ciphertext while `migrate` verifies them before publishing anything.
+type stagedEntry struct {
+	name       string
+	plaintext  []byte
+	ciphertext []byte
+}
+
+// verifyStagedEntries decrypts every staged ciphertext with verifyIDs and
+// checks it matches the plaintext that was staged. All errors are propagated,
+// so a failure aborts the migration before any file is written.
+func verifyStagedEntries(staged []stagedEntry, verifyIDs ...age.Identity) error {
+	for _, entry := range staged {
+		verified, err := decryptAll(bytes.NewReader(entry.ciphertext), verifyIDs...)
+		if err != nil {
+			return fmt.Errorf("verification failed: staged entry %q cannot be decrypted with the selected identities: %w", entry.name, err)
+		}
+
+		if !bytes.Equal(verified, entry.plaintext) {
+			return fmt.Errorf("verification failed: staged entry %q does not match original plaintext", entry.name)
+		}
+	}
+
+	return nil
+}
+
 func (cmd *MigrateCmd) Run(config *Config) error {
 	phase, err := detectMigrationPhase(config)
 	if err != nil {
@@ -1369,10 +1395,6 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 
 	// Stage: decrypt each entry and re-encrypt with the selected recipients.
 	// Store staged ciphertext in memory for verification before publishing.
-	type stagedEntry struct {
-		name       string
-		ciphertext []byte
-	}
 	staged := make([]stagedEntry, 0, len(entries))
 
 	for _, entry := range entries {
@@ -1417,39 +1439,17 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 			return fmt.Errorf("failed to close armor writer for %q: %w", entry, err)
 		}
 
-		staged = append(staged, stagedEntry{name: entry, ciphertext: buf.Bytes()})
+		staged = append(staged, stagedEntry{
+			name:       entry,
+			plaintext:  plaintext,
+			ciphertext: buf.Bytes(),
+		})
 	}
 
-	// Verify: decrypt each staged entry using ONLY the selected hybrid identities.
-	// This proves the published recipients can read every entry.
-	for _, entry := range staged {
-		r, err := crypto.WrapDecrypt(bytes.NewReader(entry.ciphertext), verifyIDs...)
-		if err != nil {
-			return fmt.Errorf("verification failed: staged entry %q cannot be decrypted with the selected identities: %w", entry.name, err)
-		}
-
-		verified, err := io.ReadAll(r)
-		if err != nil {
-			return fmt.Errorf("verification failed: could not read staged entry %q: %w", entry.name, err)
-		}
-
-		// Find the original plaintext to compare.
-		var originalPlaintext []byte
-		for _, e := range staged {
-			if e.name == entry.name {
-				// We already have the ciphertext; we need the original plaintext.
-				// Re-decrypt with all IDs to get it.
-				file, _ := pago.EntryFile(config.Store, entry.name)
-				origData, _ := os.ReadFile(file)
-				rOrig, _ := crypto.WrapDecrypt(bytes.NewReader(origData), allIDs...)
-				originalPlaintext, _ = io.ReadAll(rOrig)
-				break
-			}
-		}
-
-		if originalPlaintext != nil && !bytes.Equal(verified, originalPlaintext) {
-			return fmt.Errorf("verification failed: staged entry %q does not match original plaintext", entry.name)
-		}
+	// Verify before publishing anything: the selected hybrid identities must be
+	// able to read every staged entry, and the plaintext must be unchanged.
+	if err := verifyStagedEntries(staged, verifyIDs...); err != nil {
+		return err
 	}
 
 	fmt.Fprintf(os.Stderr, "Verified %d staged %s.\n", len(staged), englishPlural("entry", "entries", len(staged)))

@@ -6,12 +6,96 @@
 package main
 
 import (
+	"bytes"
 	"errors"
 	"strings"
 	"testing"
+
+	"filippo.io/age"
+	"filippo.io/age/armor"
 )
 
 var errClipboardTest = errors.New("test clipboard error")
+
+// encryptForTest armors and encrypts plaintext to a single recipient.
+func encryptForTest(t *testing.T, recipient age.Recipient, plaintext string) []byte {
+	t.Helper()
+
+	var buf bytes.Buffer
+	armorWriter := armor.NewWriter(&buf)
+	w, err := age.Encrypt(armorWriter, recipient)
+	if err != nil {
+		t.Fatalf("failed to create encryptor: %v", err)
+	}
+	if _, err := w.Write([]byte(plaintext)); err != nil {
+		t.Fatalf("failed to write plaintext: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("failed to close encryptor: %v", err)
+	}
+	if err := armorWriter.Close(); err != nil {
+		t.Fatalf("failed to close armor writer: %v", err)
+	}
+
+	return buf.Bytes()
+}
+
+func TestVerifyStagedEntries(t *testing.T) {
+	t.Parallel()
+
+	hybrid, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatalf("failed to generate hybrid identity: %v", err)
+	}
+	other, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatalf("failed to generate second hybrid identity: %v", err)
+	}
+
+	const plaintext = "hunter2"
+	ciphertext := encryptForTest(t, hybrid.Recipient(), plaintext)
+
+	t.Run("matching entries pass", func(t *testing.T) {
+		t.Parallel()
+
+		staged := []stagedEntry{{name: "foo", plaintext: []byte(plaintext), ciphertext: ciphertext}}
+		if err := verifyStagedEntries(staged, hybrid); err != nil {
+			t.Errorf("verifyStagedEntries() rejected a valid entry: %v", err)
+		}
+	})
+
+	t.Run("plaintext mismatch is detected", func(t *testing.T) {
+		t.Parallel()
+
+		// The ciphertext decrypts correctly, but the staged plaintext does not
+		// match it. The old verification re-read the on-disk file and discarded
+		// every error, so it could never catch this.
+		staged := []stagedEntry{{name: "foo", plaintext: []byte("tampered"), ciphertext: ciphertext}}
+		if err := verifyStagedEntries(staged, hybrid); err == nil {
+			t.Error("verifyStagedEntries() accepted a plaintext mismatch")
+		}
+	})
+
+	t.Run("undecryptable entry is detected", func(t *testing.T) {
+		t.Parallel()
+
+		// Valid ciphertext, but the verifying identity cannot decrypt it.
+		staged := []stagedEntry{{name: "foo", plaintext: []byte(plaintext), ciphertext: ciphertext}}
+		if err := verifyStagedEntries(staged, other); err == nil {
+			t.Error("verifyStagedEntries() accepted an entry it cannot decrypt")
+		}
+	})
+
+	t.Run("empty plaintext is compared", func(t *testing.T) {
+		t.Parallel()
+
+		emptyCiphertext := encryptForTest(t, hybrid.Recipient(), "")
+		staged := []stagedEntry{{name: "empty", plaintext: []byte(plaintext), ciphertext: emptyCiphertext}}
+		if err := verifyStagedEntries(staged, hybrid); err == nil {
+			t.Error("verifyStagedEntries() accepted a non-empty plaintext for an empty entry")
+		}
+	})
+}
 
 func TestValidateEntryContent(t *testing.T) {
 	t.Parallel()
