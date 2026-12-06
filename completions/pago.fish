@@ -13,13 +13,14 @@ set -l find_commands f find
 set -l generate_commands g gen generate
 set -l git_commands git
 set -l log_commands log
+set -l migrate_commands migrate
 set -l pick_commands p pick
 set -l rekey_commands rekey
 set -l rename_commands mv r rename
 set -l rewrap_commands rewrap
 set -l show_commands s show
 set -l version_commands v ver version
-set -g __pago_cmd_groups $add_commands $clip_commands $copy_commands $delete_commands $edit_commands $find_commands $generate_commands $git_commands $log_commands $pick_commands $rekey_commands $rename_commands $rewrap_commands $show_commands $version_commands
+set -g __pago_cmd_groups $add_commands $clip_commands $copy_commands $delete_commands $edit_commands $find_commands $generate_commands $git_commands $log_commands $migrate_commands $pick_commands $rekey_commands $rename_commands $rewrap_commands $show_commands $version_commands
 
 function __pago_no_subcommand
     not __fish_seen_subcommand_from $__pago_cmd_groups
@@ -139,6 +140,12 @@ end
 complete -c pago -n __pago_no_subcommand -a log -d "Show recent commits in the store's Git history"
 for cmd in $log_commands
     complete -c pago -n "__fish_seen_subcommand_from $cmd" -s n -l max-count -d "Maximum number of commits to show" -r
+end
+
+# `migrate` command options.
+complete -c pago -n __pago_no_subcommand -a migrate -d "Migrate to hybrid post-quantum keys"
+for cmd in $migrate_commands
+    complete -c pago -n "__fish_seen_subcommand_from $cmd" -s f -l force -d "Skip confirmation prompt"
 end
 
 # `pick` command options.

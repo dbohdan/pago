@@ -4,7 +4,7 @@
 # See the file `LICENSE`.
 
 # Command aliases and options.
-_pago_main_commands="add clip copy delete edit find generate git init log pick rekey rename rewrap show version"
+_pago_main_commands="add clip copy delete edit find generate git init log migrate pick rekey rename rewrap show version"
 _pago_global_options="-a --agent --confirm --no-confirm -d --dir -e --expire --git --no-git --git-email --git-name --memlock --no-memlock --passphrase-fd -s --socket -v --verbose"
 
 # Options for each subcommand. This is a case statement rather than an
@@ -21,6 +21,7 @@ _pago_subcommand_options() {
     generate) echo "-l --length -p --pattern" ;;
     git) echo "--git-command" ;;
     log) echo "-n --max-count" ;;
+    migrate) echo "-f --force" ;;
     pick) echo "-j --json -k --key --raw" ;;
     show) echo "-j --json -k --key -K --keys -p --pick --raw" ;;
     *) echo "" ;;
@@ -72,7 +73,7 @@ _pago_complete() {
     else
         # Complete subcommands or global options.
         case "$subcommand" in
-        a | add | c | clip | cp | copy | duplicate | d | del | delete | rm | e | edit | f | find | g | gen | generate | git | log | p | pick | r | rename | mv | s | show)
+        a | add | c | clip | cp | copy | duplicate | d | del | delete | rm | e | edit | f | find | g | gen | generate | git | log | migrate | p | pick | r | rename | mv | s | show)
             _pago_complete_subcommand_options "$subcommand"
             ;;
         *)
