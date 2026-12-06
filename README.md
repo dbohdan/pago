@@ -51,19 +51,33 @@ The data directory, the agent socket, and the directory that contains the socket
 
 ## Post-quantum security
 
-pago uses [age](https://age-encryption.org/)'s hybrid post-quantum key format (`age1pq1...` and `AGE-SECRET-KEY-PQ-1...`), which combines ML-KEM-768 with X25519.
+New pago password stores use age's [post-quantum](https://age-encryption.org/pq-warning) hybrid keys (`age1pq1...` and `AGE-SECRET-KEY-PQ-1...`), which combine [ML-KEM-768](https://en.wikipedia.org/wiki/ML-KEM) with [X25519](https://en.wikipedia.org/wiki/Curve25519).
 This protects against quantum computers that could break classical elliptic curve cryptography.
 
 New stores created with `pago init` use hybrid PQ keys by default.
-Existing stores using legacy X25519 keys (`age1...` without the second `1`) can still be used, but should be migrated to PQ keys as soon as possible.
-See the [age post-quantum warning](https://age-encryption.org/pq-warning) for details on the migration process.
+Existing stores using legacy X25519 keys (`age1...` but not `age1pq1...`) can still be used, although they should be migrated to PQ keys.
 
-To migrate an existing store, generate a hybrid identity, add it to your identities file (keeping the old X25519 identity so you can still decrypt old entries), **replace** the recipients file with the hybrid recipient only, then run `pago rekey`.
-Do not mix legacy and hybrid recipients in the same file: age rejects mixed recipient sets because the file would be vulnerable to quantum computers.
+To migrate a legacy store, run `pago migrate`.
+This generates a hybrid key, adds it to your identities file while keeping the old X25519 identity, replaces the recipients file, and re-encrypts every entry.
+The command asks for confirmation unless run with the option `-f`/`--force`.
+The command is idempotent and doesn't change a fully migrated store; a interrupted migration is finished on the next run.
+`pago migrate` also refreshes a running agent and, when Git is enabled, commits the changes.
+If one step fails, fix the problem and re-run the command.
 
-**Important:** Rekeying current files does not protect old ciphertext. Previous X25519-encrypted entries remain in Git history, repository clones, backups, and filesystem snapshots.
-If a password was not changed, a future attacker capable of breaking X25519 may be able to recover that same password from an old commit, even though the current entry is hybrid-encrypted.
-For users concerned about this threat model, migration may also require rotating the affected secrets or rewriting repository history.
+```shell
+pago migrate
+```
+
+Do not mix legacy and hybrid recipients in the same file: age rejects mixed recipients as insecure.
+To migrate manually instead, generate a hybrid identity, add it to your identities file (keeping the old X25519 identity so you can still decrypt old entries), replace the recipients file with the hybrid recipient only, then run `pago rekey`.
+
+Remember that rekeying current files does not change old ciphertext.
+Previous X25519-encrypted entries remain in Git history, repository clones, backups, and filesystem snapshots.
+If a password was not changed, a future attacker capable of breaking X25519 may be able to recover that same password from an old commit even though the current entry is hybrid-encrypted.
+
+To mitigate the risk, rotate the secrets or rewrite the Git repository history.
+Keep in mind that, for example, GitHub [keeps dangling commits](https://stackoverflow.com/questions/4367977/how-to-remove-a-dangling-commit-from-github/32840385).
+You can archive and encrypt the old `.git/` directory and start afresh.
 
 ## Motivation and alternatives
 
