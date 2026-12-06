@@ -25,6 +25,18 @@ import (
 // ParseRecipients parses the entire text of an recipients file,
 // supporting X25519, hybrid post-quantum, and SSH public key formats.
 func ParseRecipients(contents string) ([]age.Recipient, error) {
+	// Each parser returns a concrete type, so wrap them in closures that
+	// normalize the result to age.Recipient. This keeps the trial loop flat and
+	// makes adding a key format a one-line change.
+	parsers := []struct {
+		name  string
+		parse func(string) (age.Recipient, error)
+	}{
+		{"X25519", func(s string) (age.Recipient, error) { return age.ParseX25519Recipient(s) }},
+		{"hybrid", func(s string) (age.Recipient, error) { return age.ParseHybridRecipient(s) }},
+		{"SSH", func(s string) (age.Recipient, error) { return agessh.ParseRecipient(s) }},
+	}
+
 	lines := strings.Split(contents, "\n")
 	recips := make([]age.Recipient, 0, len(lines))
 
@@ -35,21 +47,23 @@ func ParseRecipients(contents string) ([]age.Recipient, error) {
 		}
 
 		var recipient age.Recipient
-		var err error
+		parseErrs := make([]error, 0, len(parsers))
+		found := false
 
-		// Try X25519, then hybrid PQ, then SSH.
-		recipient, err = age.ParseX25519Recipient(line)
-		if err != nil {
-			x25519Err := err
-			recipient, err = age.ParseHybridRecipient(line)
-			if err != nil {
-				hybridErr := err
-				recipient, err = agessh.ParseRecipient(line)
-				if err != nil {
-					// Join all errors to give better diagnostics.
-					return nil, fmt.Errorf("invalid recipient: %w", errors.Join(x25519Err, hybridErr, err))
-				}
+		for _, parser := range parsers {
+			var err error
+			recipient, err = parser.parse(line)
+			if err == nil {
+				found = true
+
+				break
 			}
+
+			parseErrs = append(parseErrs, fmt.Errorf("%s: %w", parser.name, err))
+		}
+
+		if !found {
+			return nil, fmt.Errorf("invalid recipient: %w", errors.Join(parseErrs...))
 		}
 
 		recips = append(recips, recipient)

@@ -3,6 +3,7 @@ package crypto
 import (
 	"bytes"
 	"io"
+	"strings"
 	"testing"
 
 	"filippo.io/age"
@@ -154,5 +155,20 @@ func TestMixedIdentitiesAndRecipients(t *testing.T) {
 	}
 	if _, ok := recips[1].(*age.HybridRecipient); !ok {
 		t.Fatalf("expected second recipient to be *age.HybridRecipient, got %T", recips[1])
+	}
+}
+
+func TestParseRecipientsInvalidLabels(t *testing.T) {
+	_, err := ParseRecipients("not-a-recipient")
+	if err == nil {
+		t.Fatal("expected an error for an invalid recipient")
+	}
+
+	// The joined error is labeled with each parser that was tried, so the
+	// diagnostics say which formats failed instead of repeating the same line.
+	for _, label := range []string{"X25519:", "hybrid:", "SSH:"} {
+		if !strings.Contains(err.Error(), label) {
+			t.Errorf("expected error to mention %q, got %q", label, err.Error())
+		}
 	}
 }
