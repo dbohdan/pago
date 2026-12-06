@@ -282,6 +282,52 @@ func TestCheckRawConflicts(t *testing.T) {
 	}
 }
 
+// FuzzAbbreviateKey ensures abbreviateKey never panics and respects its
+// documented contract: keys at or below the threshold are returned unchanged.
+func FuzzAbbreviateKey(f *testing.F) {
+	// Seed with short keys (below threshold).
+	f.Add("short")
+	f.Add("")
+
+	// Seed with keys near the threshold.
+	f.Add(strings.Repeat("a", abbreviateKeyThreshold))
+	f.Add(strings.Repeat("a", abbreviateKeyThreshold-1))
+
+	// Seed with long keys (above threshold).
+	longKey := strings.Repeat("x", 200)
+	f.Add(longKey)
+
+	// Seed with multi-byte UTF-8.
+	f.Add("日本語のキー、かなり長い可能性がある但是まだ閾値未満")
+
+	// Seed with a real recipient.
+	hybrid, _ := age.GenerateHybridIdentity()
+	if hybrid != nil {
+		f.Add(hybrid.Recipient().String())
+	}
+
+	f.Fuzz(func(t *testing.T, input string) {
+		result := abbreviateKey(input)
+
+		// Should never panic.
+
+		// Keys at or below the threshold must be returned unchanged.
+		runes := []rune(input)
+		if len(runes) <= abbreviateKeyThreshold {
+			if result != input {
+				t.Errorf("abbreviateKey modified a short key: input=%d runes, output=%d runes", len(runes), len([]rune(result)))
+			}
+
+			return
+		}
+
+		// Long keys must contain the ellipsis character.
+		if !strings.Contains(result, "…") {
+			t.Errorf("abbreviateKey output for long key lacks ellipsis: %q", result)
+		}
+	})
+}
+
 func TestCopyToClipboard(t *testing.T) {
 	t.Parallel()
 
