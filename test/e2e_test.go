@@ -1895,6 +1895,12 @@ func TestShowTree(t *testing.T) {
 // runWithPassphrase runs pago with the master password supplied on fd 3, so
 // no TTY interaction is needed. Each invocation gets a fresh pipe.
 func runWithPassphrase(args ...string) (string, string, error) {
+	return runWithPassphraseValue(password, args...)
+}
+
+// runWithPassphraseValue is runWithPassphrase with an explicit passphrase,
+// allowing tests to supply a wrong password.
+func runWithPassphraseValue(passphrase string, args ...string) (string, string, error) {
 	r, w, err := os.Pipe()
 	if err != nil {
 		return "", "", fmt.Errorf("failed to create pipe: %w", err)
@@ -1902,7 +1908,7 @@ func runWithPassphrase(args ...string) (string, string, error) {
 	defer r.Close()
 
 	go func() {
-		_, _ = w.Write([]byte(password + "\n"))
+		_, _ = w.Write([]byte(passphrase + "\n"))
 		_ = w.Close()
 	}()
 
@@ -2314,4 +2320,379 @@ func TestMigrateX25519ToHybrid(t *testing.T) {
 	if string(decrypted) != testPassword {
 		t.Fatalf("decrypted password mismatch with mixed identities: got %q, want %q", string(decrypted), testPassword)
 	}
+}
+
+// migrateFixture builds a store from scratch for `migrate` tests. identities
+// are the private keys written to the (scrypt-encrypted) identities file,
+// recipients are written to .age-recipients, and the entry is encrypted to
+// entryRecipient. This lets tests construct classic, hybrid, and partially
+// migrated stores without relying on `init`, which now creates a hybrid store.
+type migrateFixture struct {
+	dir            string
+	entryPlaintext string
+}
+
+func makeMigrateFixture(t *testing.T, identities []age.Identity, recipients []age.Recipient, entryRecipient age.Recipient) migrateFixture {
+	t.Helper()
+
+	dir := t.TempDir()
+	storeDir := filepath.Join(dir, "store")
+	if err := os.MkdirAll(storeDir, pago.DirPerms); err != nil {
+		t.Fatalf("failed to create store dir: %v", err)
+	}
+
+	fixture := migrateFixture{
+		dir:            dir,
+		entryPlaintext: "hunter2",
+	}
+
+	// Build the identities file.
+	identityLines := make([]string, 0, len(identities))
+	for _, id := range identities {
+		switch v := id.(type) {
+		case *age.X25519Identity:
+			identityLines = append(identityLines, v.String())
+		case *age.HybridIdentity:
+			identityLines = append(identityLines, v.String())
+		default:
+			t.Fatalf("unsupported identity type %T", id)
+		}
+	}
+
+	scryptRecip, err := age.NewScryptRecipient(password)
+	if err != nil {
+		t.Fatalf("failed to create scrypt recipient: %v", err)
+	}
+
+	var identBuf bytes.Buffer
+	armorWriter := armor.NewWriter(&identBuf)
+	w, err := age.Encrypt(armorWriter, scryptRecip)
+	if err != nil {
+		t.Fatalf("failed to create identities encryptor: %v", err)
+	}
+	if _, err := w.Write([]byte(strings.Join(identityLines, "\n") + "\n")); err != nil {
+		t.Fatalf("failed to write identities: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("failed to close identities writer: %v", err)
+	}
+	if err := armorWriter.Close(); err != nil {
+		t.Fatalf("failed to close identities armor writer: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "identities"), identBuf.Bytes(), pago.FilePerms); err != nil {
+		t.Fatalf("failed to write identities file: %v", err)
+	}
+
+	// Build the recipients file.
+	recipientLines := make([]string, 0, len(recipients))
+	for _, recipient := range recipients {
+		recipientLines = append(recipientLines, fmt.Sprintf("%v", recipient))
+	}
+	if err := os.WriteFile(
+		filepath.Join(storeDir, ".age-recipients"),
+		[]byte(strings.Join(recipientLines, "\n")+"\n"),
+		pago.FilePerms,
+	); err != nil {
+		t.Fatalf("failed to write recipients file: %v", err)
+	}
+
+	// Build one entry encrypted to entryRecipient.
+	var entryBuf bytes.Buffer
+	entryArmor := armor.NewWriter(&entryBuf)
+	entryWriter, err := age.Encrypt(entryArmor, entryRecipient)
+	if err != nil {
+		t.Fatalf("failed to create entry encryptor: %v", err)
+	}
+	if _, err := entryWriter.Write([]byte(fixture.entryPlaintext)); err != nil {
+		t.Fatalf("failed to write entry: %v", err)
+	}
+	if err := entryWriter.Close(); err != nil {
+		t.Fatalf("failed to close entry writer: %v", err)
+	}
+	if err := entryArmor.Close(); err != nil {
+		t.Fatalf("failed to close entry armor writer: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(storeDir, "foo.age"), entryBuf.Bytes(), pago.FilePerms); err != nil {
+		t.Fatalf("failed to write entry file: %v", err)
+	}
+
+	return fixture
+}
+
+func (f migrateFixture) files() map[string][]byte {
+	paths := map[string][]byte{}
+	for name, path := range map[string]string{
+		"identities": filepath.Join(f.dir, "identities"),
+		"recipients": filepath.Join(f.dir, "store", ".age-recipients"),
+		"entry":      filepath.Join(f.dir, "store", "foo.age"),
+	} {
+		data, _ := os.ReadFile(path)
+		paths[name] = data
+	}
+
+	return paths
+}
+
+func (f migrateFixture) migrateArgs(extra ...string) []string {
+	args := []string{"--dir", f.dir, "--socket", "", "--no-git", "migrate"}
+	return append(args, extra...)
+}
+
+func (f migrateFixture) entryData() []byte {
+	data, _ := os.ReadFile(filepath.Join(f.dir, "store", "foo.age"))
+	return data
+}
+
+func (f migrateFixture) recipientsData() []byte {
+	data, _ := os.ReadFile(filepath.Join(f.dir, "store", ".age-recipients"))
+	return data
+}
+
+func requireUnchanged(t *testing.T, before, after map[string][]byte) {
+	t.Helper()
+
+	for name, want := range before {
+		if !bytes.Equal(after[name], want) {
+			t.Errorf("%s changed when it should not have", name)
+		}
+	}
+}
+
+// TestMigrateClassicWithForce verifies the full migration of a legacy X25519
+// store: a new hybrid key is generated, the recipients file is replaced, and
+// the entry is re-encrypted so the old identity can no longer read it alone.
+func TestMigrateClassicWithForce(t *testing.T) {
+	classic, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("failed to generate X25519 identity: %v", err)
+	}
+
+	fixture := makeMigrateFixture(
+		t,
+		[]age.Identity{classic},
+		[]age.Recipient{classic.Recipient()},
+		classic.Recipient(),
+	)
+	before := fixture.files()
+
+	_, stderr, runErr := runWithPassphrase(fixture.migrateArgs("--force")...)
+	if runErr != nil {
+		t.Fatalf("migrate --force failed: %v\n%s", runErr, stderr)
+	}
+
+	recips, err := crypto.ParseRecipients(string(fixture.recipientsData()))
+	if err != nil {
+		t.Fatalf("failed to parse recipients after migration: %v", err)
+	}
+	if len(recips) != 1 {
+		t.Fatalf("expected 1 recipient after migration, got %d", len(recips))
+	}
+	if _, ok := recips[0].(*age.HybridRecipient); !ok {
+		t.Fatalf("expected a hybrid recipient after migration, got %T", recips[0])
+	}
+
+	if _, err := crypto.WrapDecrypt(bytes.NewReader(fixture.entryData()), classic); err == nil {
+		t.Error("entry still decrypts with the legacy X25519 identity after migration")
+	}
+
+	if string(fixture.recipientsData()) == string(before["recipients"]) {
+		t.Error("recipients file was not rewritten")
+	}
+}
+
+// TestMigrateAlreadyHybridNoOp verifies that running `migrate` on a store that
+// is already fully post-quantum is a no-op, even with --force. This is the
+// regression test for the key-accumulation bug: the command must not generate
+// another key, replace the recipients file, or re-encrypt the entry.
+func TestMigrateAlreadyHybridNoOp(t *testing.T) {
+	hybrid, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatalf("failed to generate hybrid identity: %v", err)
+	}
+
+	fixture := makeMigrateFixture(
+		t,
+		[]age.Identity{hybrid},
+		[]age.Recipient{hybrid.Recipient()},
+		hybrid.Recipient(),
+	)
+	before := fixture.files()
+
+	_, stderr, runErr := runWithPassphrase(fixture.migrateArgs("--force")...)
+	if runErr != nil {
+		t.Fatalf("migrate --force on an already-hybrid store failed: %v\n%s", runErr, stderr)
+	}
+	if !strings.Contains(stderr, "Store is already migrated") {
+		t.Errorf("expected no-op diagnostic, got %q", stderr)
+	}
+
+	requireUnchanged(t, before, fixture.files())
+}
+
+// TestMigrateHybridRecipientsClassicEntry verifies the partial-migration
+// ("finish in place") path: hybrid recipients are already configured but an
+// entry is still classic-encrypted. `migrate` must re-encrypt the entry to the
+// configured recipients without generating a key or changing the key files.
+func TestMigrateHybridRecipientsClassicEntry(t *testing.T) {
+	classic, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("failed to generate X25519 identity: %v", err)
+	}
+	hybrid, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatalf("failed to generate hybrid identity: %v", err)
+	}
+
+	fixture := makeMigrateFixture(
+		t,
+		[]age.Identity{classic, hybrid},
+		[]age.Recipient{hybrid.Recipient()},
+		classic.Recipient(),
+	)
+	before := fixture.files()
+
+	_, stderr, runErr := runWithPassphrase(fixture.migrateArgs("--force")...)
+	if runErr != nil {
+		t.Fatalf("migrate --force on a partially migrated store failed: %v\n%s", runErr, stderr)
+	}
+
+	after := fixture.files()
+	requireUnchanged(t, map[string][]byte{
+		"identities": before["identities"],
+		"recipients": before["recipients"],
+	}, after)
+
+	r, err := crypto.WrapDecrypt(bytes.NewReader(fixture.entryData()), hybrid)
+	if err != nil {
+		t.Fatalf("entry does not decrypt with the hybrid identity: %v", err)
+	}
+	got, err := io.ReadAll(r)
+	if err != nil {
+		t.Fatalf("failed to read migrated entry: %v", err)
+	}
+	if string(got) != fixture.entryPlaintext {
+		t.Errorf("migrated entry: got %q, want %q", string(got), fixture.entryPlaintext)
+	}
+}
+
+// TestMigrateClassicRecipientsHybridIdentity guards against a false "already
+// migrated" signal: the documented manual migration adds a hybrid identity
+// while recipients are still classic. `migrate` must still perform a full
+// migration in that state.
+func TestMigrateClassicRecipientsHybridIdentity(t *testing.T) {
+	classic, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("failed to generate X25519 identity: %v", err)
+	}
+	hybrid, err := age.GenerateHybridIdentity()
+	if err != nil {
+		t.Fatalf("failed to generate hybrid identity: %v", err)
+	}
+
+	fixture := makeMigrateFixture(
+		t,
+		[]age.Identity{classic, hybrid},
+		[]age.Recipient{classic.Recipient()},
+		classic.Recipient(),
+	)
+
+	_, stderr, runErr := runWithPassphrase(fixture.migrateArgs("--force")...)
+	if runErr != nil {
+		t.Fatalf("migrate --force failed: %v\n%s", runErr, stderr)
+	}
+	if strings.Contains(stderr, "Store is already migrated") {
+		t.Error("migrate incorrectly reported a classic-recipient store as already migrated")
+	}
+
+	recips, err := crypto.ParseRecipients(string(fixture.recipientsData()))
+	if err != nil {
+		t.Fatalf("failed to parse recipients after migration: %v", err)
+	}
+	if _, ok := recips[0].(*age.HybridRecipient); !ok {
+		t.Fatalf("expected a hybrid recipient after migration, got %T", recips[0])
+	}
+}
+
+// TestMigrateWrongPassword verifies that a wrong master password fails with the
+// decryption exit code and leaves every file untouched.
+func TestMigrateWrongPassword(t *testing.T) {
+	classic, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("failed to generate X25519 identity: %v", err)
+	}
+
+	fixture := makeMigrateFixture(
+		t,
+		[]age.Identity{classic},
+		[]age.Recipient{classic.Recipient()},
+		classic.Recipient(),
+	)
+	before := fixture.files()
+
+	_, _, runErr := runWithPassphraseValue("wrong-password", fixture.migrateArgs("--force")...)
+	if runErr == nil {
+		t.Fatal("migrate succeeded with a wrong master password")
+	}
+	requireExitCode(t, pago.ExitDecryption, runErr)
+
+	requireUnchanged(t, before, fixture.files())
+}
+
+// TestMigrateCancel verifies that declining the confirmation prompt aborts the
+// migration without touching any file. It needs a TTY for the prompt and fd 3
+// for the password.
+func TestMigrateCancel(t *testing.T) {
+	classic, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("failed to generate X25519 identity: %v", err)
+	}
+
+	fixture := makeMigrateFixture(
+		t,
+		[]age.Identity{classic},
+		[]age.Recipient{classic.Recipient()},
+		classic.Recipient(),
+	)
+	before := fixture.files()
+
+	r, w, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("failed to create pipe: %v", err)
+	}
+	defer r.Close()
+
+	go func() {
+		_, _ = w.Write([]byte(password + "\n"))
+		_ = w.Close()
+	}()
+
+	c, err := expect.NewConsole(expect.WithDefaultTimeout(10 * time.Second))
+	if err != nil {
+		t.Fatalf("failed to create console: %v", err)
+	}
+	defer c.Close()
+
+	args := append([]string{"--dir", fixture.dir, "--socket", "", "--no-git", "--passphrase-fd", "3"}, "migrate")
+	cmd := exec.Command(commandPago, args...)
+	cmd.ExtraFiles = []*os.File{r}
+	cmd.Stdin = c.Tty()
+	cmd.Stdout = c.Tty()
+	cmd.Stderr = c.Tty()
+
+	if err := cmd.Start(); err != nil {
+		t.Fatalf("failed to start migrate: %v", err)
+	}
+
+	if _, err := c.ExpectString("Proceed with migration?"); err != nil {
+		t.Fatalf("confirmation prompt not shown: %v", err)
+	}
+	if _, err := c.Send("n"); err != nil {
+		t.Fatalf("failed to send decline: %v", err)
+	}
+
+	if err := cmd.Wait(); err != nil {
+		t.Fatalf("migrate failed after cancellation: %v", err)
+	}
+
+	requireUnchanged(t, before, fixture.files())
 }

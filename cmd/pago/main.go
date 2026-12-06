@@ -1099,53 +1099,187 @@ func identityTypeName(id age.Identity) string {
 	}
 }
 
-func (cmd *MigrateCmd) Run(config *Config) error {
-	if config.Verbose {
-		printRepr(cmd)
+// migrationPhase describes what `migrate` needs to do. It carries the password
+// and decrypted identities so the command can reuse the single unlock instead
+// of prompting for the master password a second time.
+type migrationPhase struct {
+	alreadyMigrated  bool
+	reuseRecipients  bool
+	hybridRecipients []age.Recipient
+	hybridIdentities []age.Identity
+	password         string
+	identitiesText   string
+	ids              []age.Identity
+}
+
+// detectMigrationPhase decides whether a store still needs migration. The
+// recipients file is authoritative for new encryptions, so a hybrid recipients
+// file means no new key should be generated; the entries decide whether the
+// migration has finished. A hybrid identity in the identities file alone is not
+// a reliable signal: the documented manual migration adds one while recipients
+// are still classic, and a crash can leave hybrid recipients with entries that
+// are still classic-encrypted.
+func detectMigrationPhase(config *Config) (migrationPhase, error) {
+	phase := migrationPhase{}
+
+	if !pathExists(config.Recipients) {
+		return phase, errors.New("recipients file does not exist; store is not initialized")
 	}
 
-	// Preflight: check that the store is initialized before prompting for password.
 	if !pathExists(config.Identities) {
-		return errors.New("identities file does not exist; store is not initialized")
+		return phase, errors.New("identities file does not exist; store is not initialized")
 	}
 
-	// Read the password once for both decryption and re-encryption.
-	password, err := input.SecureRead("Enter password to unlock identities: ")
-	if err != nil {
-		return fmt.Errorf("failed to read password: %w", err)
-	}
-
-	// Decrypt the identities file using the password.
+	// Unlock the identities exactly once. The result is reused by Run.
 	encryptedData, err := os.ReadFile(config.Identities)
 	if err != nil {
-		return fmt.Errorf("failed to read identities file: %w", err)
+		return phase, fmt.Errorf("failed to read identities file: %w", err)
 	}
 
-	scryptID, err := age.NewScryptIdentity(password)
+	phase.password, err = input.SecureRead("Enter password to unlock identities: ")
 	if err != nil {
-		return fmt.Errorf("failed to create scrypt identity: %w", err)
+		return phase, fmt.Errorf("failed to read password: %w", err)
+	}
+
+	scryptID, err := age.NewScryptIdentity(phase.password)
+	if err != nil {
+		return phase, fmt.Errorf("failed to create scrypt identity: %w", err)
 	}
 
 	r, err := crypto.WrapDecrypt(bytes.NewReader(encryptedData), scryptID)
 	if err != nil {
-		return fmt.Errorf("failed to decrypt identities: %w", err)
+		return phase, fmt.Errorf("failed to decrypt identities: %w", err)
 	}
 
 	decrypted, err := io.ReadAll(r)
 	if err != nil {
-		return fmt.Errorf("failed to read decrypted content: %w", err)
+		return phase, fmt.Errorf("failed to read decrypted content: %w", err)
 	}
 
-	identitiesText := string(decrypted)
+	phase.identitiesText = string(decrypted)
 
-	ids, err := crypto.ParseIdentities(identitiesText)
+	phase.ids, err = crypto.ParseIdentities(phase.identitiesText)
 	if err != nil {
-		return fmt.Errorf("failed to parse identities: %w", err)
+		return phase, fmt.Errorf("failed to parse identities: %w", err)
 	}
 
-	if len(ids) == 0 {
-		return errors.New("no identities found in identities file")
+	if len(phase.ids) == 0 {
+		return phase, errors.New("no identities found in identities file")
 	}
+
+	recipientsData, err := os.ReadFile(config.Recipients)
+	if err != nil {
+		return phase, fmt.Errorf("failed to read recipients file: %w", err)
+	}
+
+	recipients, err := crypto.ParseRecipients(string(recipientsData))
+	if err != nil {
+		return phase, fmt.Errorf("failed to parse recipients: %w", err)
+	}
+
+	if len(recipients) == 0 {
+		return phase, errors.New("no recipients found in recipients file")
+	}
+
+	for _, recipient := range recipients {
+		if _, ok := recipient.(*age.HybridRecipient); !ok {
+			// Any classic recipient means the store is still on the classic
+			// path: generate a fresh hybrid key and migrate fully.
+			return phase, nil
+		}
+	}
+
+	// All recipients are hybrid. Collect the identities that can actually use
+	// them, and check whether every entry is already decryptable with those
+	// identities alone.
+	hybridRecipientStrings := make(map[string]bool, len(recipients))
+	for _, recipient := range recipients {
+		hybridRecipientStrings[fmt.Sprintf("%v", recipient)] = true
+	}
+
+	for _, id := range phase.ids {
+		hybridID, ok := id.(*age.HybridIdentity)
+		if !ok {
+			continue
+		}
+
+		if hybridRecipientStrings[hybridID.Recipient().String()] {
+			phase.hybridIdentities = append(phase.hybridIdentities, hybridID)
+		}
+	}
+
+	if len(phase.hybridIdentities) == 0 {
+		return phase, errors.New("no identity in the identities file matches the configured hybrid recipients")
+	}
+
+	phase.hybridRecipients = recipients
+	phase.reuseRecipients = true
+
+	entries, err := pago.ListFiles(config.Store, pago.EntryFilter(config.Store, nil))
+	if err != nil {
+		return phase, fmt.Errorf("failed to list passwords: %w", err)
+	}
+
+	for _, entry := range entries {
+		file, err := pago.EntryFile(config.Store, entry)
+		if err != nil {
+			return phase, fmt.Errorf("failed to get path for %q: %w", entry, err)
+		}
+
+		entryData, err := os.ReadFile(file)
+		if err != nil {
+			return phase, fmt.Errorf("failed to read password file %q: %w", entry, err)
+		}
+
+		// A successful decryption with only the hybrid identities proves the
+		// entry is already protected against quantum computers.
+		_, err = decryptAll(bytes.NewReader(entryData), phase.hybridIdentities...)
+		if err != nil {
+			// Some entries still need re-encryption; finish migration in place
+			// without generating another key.
+			return phase, nil
+		}
+	}
+
+	phase.alreadyMigrated = true
+
+	return phase, nil
+}
+
+// decryptAll decrypts r and reads it fully to EOF, so payload errors are not
+// mistaken for a successful header-only decryption.
+func decryptAll(r io.Reader, identities ...age.Identity) ([]byte, error) {
+	reader, err := crypto.WrapDecrypt(r, identities...)
+	if err != nil {
+		return nil, err
+	}
+
+	content, err := io.ReadAll(reader)
+	if err != nil {
+		return nil, fmt.Errorf("failed to read decrypted content: %w", err)
+	}
+
+	return content, nil
+}
+
+func (cmd *MigrateCmd) Run(config *Config) error {
+	phase, err := detectMigrationPhase(config)
+	if err != nil {
+		return err
+	}
+
+	if phase.alreadyMigrated {
+		fmt.Fprintln(os.Stderr, "Store is already migrated to hybrid post-quantum keys.")
+		return nil
+	}
+
+	if config.Verbose {
+		printRepr(cmd)
+	}
+
+	password := phase.password
+	identitiesText := phase.identitiesText
+	ids := phase.ids
 
 	// Display current identities with their types and recipients.
 	fmt.Fprintf(os.Stderr, "Current identities:\n")
@@ -1169,24 +1303,16 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 	}
 	fmt.Fprintln(os.Stderr)
 
-	// Check if migration is needed.
-	hasHybrid := false
-	for _, id := range ids {
-		if _, ok := id.(*age.HybridIdentity); ok {
-			hasHybrid = true
-			break
-		}
-	}
-
-	if !hasHybrid {
-		fmt.Fprintf(os.Stderr, "No hybrid identity found in the identities file.\n")
-		fmt.Fprintf(os.Stderr, "Migrating will generate a new hybrid key (ML-KEM-768 + X25519) and re-encrypt all entries.\n\n")
+	// Report the migration plan, then ask for confirmation unless --force is
+	// given. --force only skips the prompt; it does not override the
+	// already-migrated no-op above.
+	if phase.reuseRecipients {
+		fmt.Fprintf(os.Stderr, "The recipients file already contains hybrid post-quantum recipients.\n")
+		fmt.Fprintf(os.Stderr, "Finishing migration: re-encrypting entries to the configured recipients without generating a new key.\n\n")
 	} else {
-		fmt.Fprintf(os.Stderr, "The identities file already contains at least one hybrid identity.\n")
-		fmt.Fprintf(os.Stderr, "Migrating will generate an additional hybrid key and re-encrypt all entries.\n\n")
+		fmt.Fprintf(os.Stderr, "Migrating will generate a new hybrid key (ML-KEM-768 + X25519) and re-encrypt all entries.\n\n")
 	}
 
-	// Ask for confirmation unless --force is given.
 	if !cmd.Force {
 		if !input.IsTerminal() {
 			return errors.New("cannot prompt for confirmation: stdin is not a terminal; pass --force to migrate without confirmation")
@@ -1203,13 +1329,31 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 		}
 	}
 
-	// Generate a new hybrid identity.
-	newID, err := age.GenerateHybridIdentity()
-	if err != nil {
-		return fmt.Errorf("failed to generate hybrid identity: %w", err)
-	}
+	// Select the recipients and identities to use for this migration.
+	var recipients []age.Recipient
+	var verifyIDs []age.Identity
+	var newID *age.HybridIdentity
+	updateIdentities := false
+	replaceRecipients := false
+	combinedIdentities := identitiesText
 
-	fmt.Fprintf(os.Stderr, "Generated new hybrid identity: %s\n", newID.Recipient().String())
+	if phase.reuseRecipients {
+		recipients = phase.hybridRecipients
+		verifyIDs = phase.hybridIdentities
+	} else {
+		newID, err = age.GenerateHybridIdentity()
+		if err != nil {
+			return fmt.Errorf("failed to generate hybrid identity: %w", err)
+		}
+
+		fmt.Fprintf(os.Stderr, "Generated new hybrid identity: %s\n", newID.Recipient().String())
+
+		recipients = []age.Recipient{newID.Recipient()}
+		verifyIDs = []age.Identity{newID}
+		updateIdentities = true
+		replaceRecipients = true
+		combinedIdentities = strings.TrimRight(identitiesText, "\n") + "\n" + newID.String() + "\n"
+	}
 
 	// Preflight: enumerate and decrypt all entries before making any changes.
 	entries, err := pago.ListFiles(config.Store, pago.EntryFilter(config.Store, nil))
@@ -1217,13 +1361,13 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 		return fmt.Errorf("failed to list passwords: %w", err)
 	}
 
-	// Parse the updated identities (old + new) for decryption during staging.
-	allIDs, err := crypto.ParseIdentities(identitiesText + "\n" + newID.String())
+	// Parse the updated identities (old + new, if any) for decryption during staging.
+	allIDs, err := crypto.ParseIdentities(combinedIdentities)
 	if err != nil {
-		return fmt.Errorf("failed to parse identities with new key: %w", err)
+		return fmt.Errorf("failed to parse identities for migration: %w", err)
 	}
 
-	// Stage: decrypt each entry and re-encrypt with ONLY the new hybrid recipient.
+	// Stage: decrypt each entry and re-encrypt with the selected recipients.
 	// Store staged ciphertext in memory for verification before publishing.
 	type stagedEntry struct {
 		name       string
@@ -1253,10 +1397,10 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 			return fmt.Errorf("failed to read decrypted content from %q: %w", entry, err)
 		}
 
-		// Re-encrypt with ONLY the new hybrid recipient.
+		// Re-encrypt with the selected hybrid recipients.
 		var buf bytes.Buffer
 		armorWriter := armor.NewWriter(&buf)
-		w, err := age.Encrypt(armorWriter, newID.Recipient())
+		w, err := age.Encrypt(armorWriter, recipients...)
 		if err != nil {
 			return fmt.Errorf("failed to create encryptor for %q: %w", entry, err)
 		}
@@ -1276,12 +1420,12 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 		staged = append(staged, stagedEntry{name: entry, ciphertext: buf.Bytes()})
 	}
 
-	// Verify: decrypt each staged entry using ONLY the new hybrid identity.
-	// This proves the new key can read every entry.
+	// Verify: decrypt each staged entry using ONLY the selected hybrid identities.
+	// This proves the published recipients can read every entry.
 	for _, entry := range staged {
-		r, err := crypto.WrapDecrypt(bytes.NewReader(entry.ciphertext), newID)
+		r, err := crypto.WrapDecrypt(bytes.NewReader(entry.ciphertext), verifyIDs...)
 		if err != nil {
-			return fmt.Errorf("verification failed: staged entry %q cannot be decrypted with new identity: %w", entry.name, err)
+			return fmt.Errorf("verification failed: staged entry %q cannot be decrypted with the selected identities: %w", entry.name, err)
 		}
 
 		verified, err := io.ReadAll(r)
@@ -1310,45 +1454,52 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 
 	fmt.Fprintf(os.Stderr, "Verified %d staged %s.\n", len(staged), englishPlural("entry", "entries", len(staged)))
 
-	// Publish: write the identities file first (contains old + new identities).
-	combinedIdentities := strings.TrimRight(identitiesText, "\n") + "\n" + newID.String() + "\n"
+	// Publish: write the identities file only when a new key was generated.
+	if updateIdentities {
+		scryptRecip, err := age.NewScryptRecipient(password)
+		if err != nil {
+			return fmt.Errorf("failed to create scrypt recipient: %w", err)
+		}
 
-	scryptRecip, err := age.NewScryptRecipient(password)
-	if err != nil {
-		return fmt.Errorf("failed to create scrypt recipient: %w", err)
+		var identBuf bytes.Buffer
+		armorWriter := armor.NewWriter(&identBuf)
+		w, err := age.Encrypt(armorWriter, scryptRecip)
+		if err != nil {
+			return fmt.Errorf("failed to create encryptor: %w", err)
+		}
+
+		if _, err := w.Write([]byte(combinedIdentities)); err != nil {
+			return fmt.Errorf("failed to write identities: %w", err)
+		}
+
+		if err := w.Close(); err != nil {
+			return fmt.Errorf("failed to close encryptor: %w", err)
+		}
+
+		if err := armorWriter.Close(); err != nil {
+			return fmt.Errorf("failed to close armor writer: %w", err)
+		}
+
+		if err := pago.WriteFileAtomic(config.Identities, identBuf.Bytes(), pago.FilePerms); err != nil {
+			return fmt.Errorf("failed to write identities file: %w", err)
+		}
+
+		fmt.Fprintf(os.Stderr, "Updated identities file.\n")
 	}
 
-	var identBuf bytes.Buffer
-	armorWriter := armor.NewWriter(&identBuf)
-	w, err := age.Encrypt(armorWriter, scryptRecip)
-	if err != nil {
-		return fmt.Errorf("failed to create encryptor: %w", err)
+	// Publish: replace the recipients file only when a new key was generated.
+	if replaceRecipients {
+		recipientLines := make([]string, 0, len(recipients))
+		for _, recipient := range recipients {
+			recipientLines = append(recipientLines, fmt.Sprintf("%v", recipient))
+		}
+
+		if err := pago.WriteFileAtomic(config.Recipients, []byte(strings.Join(recipientLines, "\n")+"\n"), pago.FilePerms); err != nil {
+			return fmt.Errorf("failed to write recipients file: %w", err)
+		}
+
+		fmt.Fprintf(os.Stderr, "Replaced recipients file with hybrid recipient.\n")
 	}
-
-	if _, err := w.Write([]byte(combinedIdentities)); err != nil {
-		return fmt.Errorf("failed to write identities: %w", err)
-	}
-
-	if err := w.Close(); err != nil {
-		return fmt.Errorf("failed to close encryptor: %w", err)
-	}
-
-	if err := armorWriter.Close(); err != nil {
-		return fmt.Errorf("failed to close armor writer: %w", err)
-	}
-
-	if err := pago.WriteFileAtomic(config.Identities, identBuf.Bytes(), pago.FilePerms); err != nil {
-		return fmt.Errorf("failed to write identities file: %w", err)
-	}
-
-	fmt.Fprintf(os.Stderr, "Updated identities file.\n")
-
-	// Publish: replace the recipients file with the new hybrid recipient only.
-	if err := pago.WriteFileAtomic(config.Recipients, []byte(newID.Recipient().String()+"\n"), pago.FilePerms); err != nil {
-		return fmt.Errorf("failed to write recipients file: %w", err)
-	}
-
-	fmt.Fprintf(os.Stderr, "Replaced recipients file with hybrid recipient.\n")
 
 	// Publish: write all staged entries.
 	for _, entry := range staged {
@@ -1368,17 +1519,23 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 		fmt.Fprintf(os.Stderr, "No entries to re-encrypt.\n")
 	}
 
-	// Push the updated identities to the agent if it's running.
-	// Report agent failure separately from on-disk migration success.
-	if err := pushIdentitiesToAgent(config.Socket, combinedIdentities); err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: migration succeeded on disk, but failed to update agent: %v\n", err)
-		fmt.Fprintf(os.Stderr, "You may need to restart the agent manually.\n")
+	// Only a migration that generated a key changes the identities file, so
+	// there is nothing new to push to the agent otherwise.
+	if updateIdentities {
+		if err := pushIdentitiesToAgent(config.Socket, combinedIdentities); err != nil {
+			fmt.Fprintf(os.Stderr, "Warning: migration succeeded on disk, but failed to update agent: %v\n", err)
+			fmt.Fprintf(os.Stderr, "You may need to restart the agent manually.\n")
+		}
 	}
 
-	// Commit to Git if enabled.
+	// Commit to Git if enabled. Include the recipients file only when it changed.
 	// Report Git failure separately from on-disk migration success.
 	if config.Git {
-		files := []string{config.Recipients}
+		files := []string{}
+		if replaceRecipients {
+			files = append(files, config.Recipients)
+		}
+
 		for _, entry := range staged {
 			file, err := pago.EntryFile(config.Store, entry.name)
 			if err != nil {
@@ -1401,7 +1558,10 @@ func (cmd *MigrateCmd) Run(config *Config) error {
 	}
 
 	fmt.Fprintf(os.Stderr, "\nMigration complete.\n")
-	fmt.Fprintf(os.Stderr, "Old identities are retained for backward compatibility.\n")
+	if updateIdentities {
+		fmt.Fprintf(os.Stderr, "Old identities are retained for backward compatibility.\n")
+	}
+
 	fmt.Fprintf(os.Stderr, "Note: rekeying does not protect old ciphertext in Git history, clones, or backups.\n")
 	fmt.Fprintf(os.Stderr, "If an old key or plaintext may have been exposed, rotate the stored credentials.\n")
 
