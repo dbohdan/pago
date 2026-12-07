@@ -65,6 +65,7 @@ complete -c pago -l no-memlock -d "Don't lock agent memory"
 complete -c pago -l passphrase-fd -d "Read the master password from this file descriptor instead of prompting" -r
 complete -c pago -s s -l socket -d "Agent socket path" -r
 complete -c pago -s v -l verbose -d "Print debugging information"
+complete -c pago -s V -l version -d "Print version number and exit"
 
 # Options for the individual commands.
 # `add` command options.

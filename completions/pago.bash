@@ -5,7 +5,7 @@
 
 # Command aliases and options.
 _pago_main_commands="add clip copy delete edit find generate git init log migrate pick rekey rename rewrap show version"
-_pago_global_options="-a --agent --confirm --no-confirm -d --dir -e --expire --git --no-git --git-email --git-name --memlock --no-memlock --passphrase-fd -s --socket -v --verbose"
+_pago_global_options="-a --agent --confirm --no-confirm -d --dir -e --expire --git --no-git --git-email --git-name --memlock --no-memlock --passphrase-fd -s --socket -v --verbose -V --version"
 
 # Options for each subcommand. This is a case statement rather than an
 # associative array (`declare -A`) so the completions also work on Bash 3.2,

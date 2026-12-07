@@ -125,6 +125,56 @@ func TestVersion(t *testing.T) {
 	}
 }
 
+// TestVersionFlag verifies that -V and --version are synonyms for the version
+// subcommand: they print the same version string and exit successfully.
+func TestVersionFlag(t *testing.T) {
+	want, _, err := runCommand("version")
+	if err != nil {
+		t.Fatalf("version subcommand failed: %v", err)
+	}
+
+	for _, flag := range []string{"-V", "--version"} {
+		t.Run(flag, func(t *testing.T) {
+			stdout, stderr, runErr := runCommand(flag)
+			if runErr != nil {
+				t.Fatalf("pago %s failed: %v\n%s", flag, runErr, stderr)
+			}
+			if stdout != want {
+				t.Errorf("pago %s = %q, want %q", flag, stdout, want)
+			}
+		})
+	}
+}
+
+// TestVersionInHelp verifies that the version flag is discoverable in --help.
+func TestVersionInHelp(t *testing.T) {
+	stdout, _, _ := runCommand("--help")
+
+	if !strings.Contains(stdout, "--version") {
+		t.Error("Expected --version in --help output")
+	}
+}
+
+// TestVersionNoStoreDir verifies that printing the version never creates the
+// store directory, for the flag and the subcommand (including aliases).
+func TestVersionNoStoreDir(t *testing.T) {
+	for _, args := range [][]string{{"version"}, {"v"}, {"ver"}, {"-V"}, {"--version"}} {
+		t.Run(strings.Join(args, "_"), func(t *testing.T) {
+			dataDir := t.TempDir()
+			stdout, _, err := runCommandEnv([]string{"PAGO_DIR=" + filepath.Join(dataDir, "data")}, args...)
+			if err != nil {
+				t.Fatalf("pago %v failed: %v", args, err)
+			}
+			if !regexp.MustCompile(`\d+\.\d+\.\d+`).MatchString(stdout) {
+				t.Errorf("pago %v did not print a version: %q", args, stdout)
+			}
+			if _, err := os.Stat(filepath.Join(dataDir, "data")); err == nil {
+				t.Errorf("pago %v created the data directory", args)
+			}
+		})
+	}
+}
+
 // requireExitCode runs the test and checks that the process exited with code.
 func requireExitCode(t *testing.T, want int, err error) {
 	t.Helper()

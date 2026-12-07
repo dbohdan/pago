@@ -51,17 +51,18 @@ import (
 
 type CLI struct {
 	// Global options.
-	AgentExecutable string        `short:"a" name:"agent" env:"${AgentEnv}" default:"${DefaultAgent}" help:"Agent executable (${env})"`
-	Confirm         bool          `env:"${ConfirmEnv}" default:"true" negatable:"" help:"Enter passwords twice (${env})"`
-	Dir             string        `short:"d" env:"${DataDirEnv}" default:"${DefaultDataDir}" help:"Store location (${env})"`
-	Expire          pago.Duration `short:"e" env:"${ExpireEnv}" default:"0" help:"Agent expiration time (Go duration or integer seconds, 0 to disable, ${env})"`
-	Git             bool          `env:"${GitEnv}" default:"true" negatable:"" help:"Commit to Git (${env})"`
-	GitEmail        string        `env:"${GitEmailEnv}" default:"${GitEmail}" help:"Email for Git commits (${env})"`
-	GitName         string        `env:"${GitNameEnv}" default:"${GitName}" help:"Name for Git commits (${env})"`
-	Memlock         bool          `env:"${MemlockEnv}" default:"true" negatable:"" help:"Lock agent memory with mlockall(2) (${env})"`
-	PassphraseFD    int           `name:"passphrase-fd" env:"${PassphraseFDEnv}" default:"-1" help:"Read the master password from this file descriptor instead of prompting (${env})"`
-	Socket          string        `short:"s" env:"${SocketEnv}" default:"${DefaultSocket}" help:"Agent socket path (blank to disable, ${env})"`
-	Verbose         bool          `short:"v" hidden:"" help:"Print debugging information"`
+	AgentExecutable string           `short:"a" name:"agent" env:"${AgentEnv}" default:"${DefaultAgent}" help:"Agent executable (${env})"`
+	Confirm         bool             `env:"${ConfirmEnv}" default:"true" negatable:"" help:"Enter passwords twice (${env})"`
+	Dir             string           `short:"d" env:"${DataDirEnv}" default:"${DefaultDataDir}" help:"Store location (${env})"`
+	Expire          pago.Duration    `short:"e" env:"${ExpireEnv}" default:"0" help:"Agent expiration time (Go duration or integer seconds, 0 to disable, ${env})"`
+	Git             bool             `env:"${GitEnv}" default:"true" negatable:"" help:"Commit to Git (${env})"`
+	GitEmail        string           `env:"${GitEmailEnv}" default:"${GitEmail}" help:"Email for Git commits (${env})"`
+	GitName         string           `env:"${GitNameEnv}" default:"${GitName}" help:"Name for Git commits (${env})"`
+	Memlock         bool             `env:"${MemlockEnv}" default:"true" negatable:"" help:"Lock agent memory with mlockall(2) (${env})"`
+	PassphraseFD    int              `name:"passphrase-fd" env:"${PassphraseFDEnv}" default:"-1" help:"Read the master password from this file descriptor instead of prompting (${env})"`
+	Socket          string           `short:"s" env:"${SocketEnv}" default:"${DefaultSocket}" help:"Agent socket path (blank to disable, ${env})"`
+	Verbose         bool             `short:"v" hidden:"" help:"Print debugging information"`
+	VersionFlag     kong.VersionFlag `short:"V" name:"version" help:"Print version number and exit"`
 
 	// Commands.
 	Add        AddCmd      `cmd:"" aliases:"a" help:"Create new password entry"`
@@ -2306,6 +2307,7 @@ func main() {
 			"DefaultSocket":  defaultSocket,
 			"GitEmail":       GitEmail,
 			"GitName":        GitName,
+			"version":        pago.Version,
 
 			"AgentEnv":        pago.AgentEnv,
 			"ClipEnv":         pago.ClipEnv,
@@ -2361,9 +2363,14 @@ func main() {
 		printRepr(config)
 	}
 
-	err = os.MkdirAll(config.Store, pago.DirPerms)
-	if err != nil {
-		pago.ExitWithError("failed to create password store directory: %v", err)
+	// Printing the version must not create the store directory. The -V/--version
+	// flag exits during parsing (before reaching here), so this special case
+	// keeps the `version` subcommand consistent with it.
+	if ctx.Command() != "version" {
+		err = os.MkdirAll(config.Store, pago.DirPerms)
+		if err != nil {
+			pago.ExitWithError("failed to create password store directory: %v", err)
+		}
 	}
 
 	if err := ctx.Run(config); err != nil {
