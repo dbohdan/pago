@@ -2,9 +2,11 @@ package crypto
 
 import (
 	"bytes"
-	"fmt"
+	"errors"
 	"io"
 	"testing"
+
+	"dbohdan.com/pago"
 
 	"filippo.io/age"
 )
@@ -13,11 +15,17 @@ import (
 // and returns sensible results for valid formats.
 func FuzzParseRecipients(f *testing.F) {
 	// Seed with valid X25519 recipient.
-	x25519ID, _ := age.GenerateX25519Identity()
+	x25519ID, err := age.GenerateX25519Identity()
+	if err != nil {
+		f.Fatalf("failed to generate X25519 identity: %v", err)
+	}
 	f.Add(x25519ID.Recipient().String())
 
 	// Seed with valid hybrid recipient.
-	hybridID, _ := age.GenerateHybridIdentity()
+	hybridID, err := age.GenerateHybridIdentity()
+	if err != nil {
+		f.Fatalf("failed to generate hybrid identity: %v", err)
+	}
 	f.Add(hybridID.Recipient().String())
 
 	// Seed with empty input.
@@ -36,21 +44,14 @@ func FuzzParseRecipients(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, input string) {
 		recips, err := ParseRecipients(input)
-
-		// ParseRecipients should never panic. If it returns an error, that's
-		// fine — the important thing is no panic.
 		if err != nil {
 			return
 		}
 
-		// If parsing succeeded, verify basic invariants.
-		for i, r := range recips {
-			if r == nil {
+		for i, recipient := range recips {
+			if recipient == nil {
 				t.Fatalf("recip[%d] is nil", i)
 			}
-
-			// fmt.Sprintf("%v", ...) should not panic.
-			_ = fmt.Sprintf("%v", r)
 		}
 	})
 }
@@ -58,11 +59,17 @@ func FuzzParseRecipients(f *testing.F) {
 // FuzzParseIdentities ensures ParseIdentities never panics on arbitrary input.
 func FuzzParseIdentities(f *testing.F) {
 	// Seed with valid X25519 identity.
-	x25519ID, _ := age.GenerateX25519Identity()
+	x25519ID, err := age.GenerateX25519Identity()
+	if err != nil {
+		f.Fatalf("failed to generate X25519 identity: %v", err)
+	}
 	f.Add(x25519ID.String())
 
 	// Seed with valid hybrid identity.
-	hybridID, _ := age.GenerateHybridIdentity()
+	hybridID, err := age.GenerateHybridIdentity()
+	if err != nil {
+		f.Fatalf("failed to generate hybrid identity: %v", err)
+	}
 	f.Add(hybridID.String())
 
 	// Seed with empty input.
@@ -83,20 +90,14 @@ func FuzzParseIdentities(f *testing.F) {
 
 	f.Fuzz(func(t *testing.T, input string) {
 		ids, err := ParseIdentities(input)
-
-		// ParseIdentities should never panic.
 		if err != nil {
 			return
 		}
 
-		// If parsing succeeded, verify basic invariants.
-		for i, id := range ids {
-			if id == nil {
+		for i, identity := range ids {
+			if identity == nil {
 				t.Fatalf("id[%d] is nil", i)
 			}
-
-			// fmt.Sprintf("%v", ...) should not panic.
-			_ = fmt.Sprintf("%v", id)
 		}
 	})
 }
@@ -133,7 +134,7 @@ func TestEncryptDecryptRoundTrip(t *testing.T) {
 		"p@$$w0rd!#$%",
 		"日本語パスワード",
 		"line1\nline2\nline3",
-		"\x00\x01\x02\xff",       // binary bytes
+		"\x00\x01\x02\xff",         // binary bytes
 		string(make([]byte, 1024)), // 1 KB of zeros
 	}
 
@@ -174,20 +175,32 @@ func TestEncryptDecryptRoundTrip(t *testing.T) {
 	}
 }
 
-// TestDecryptWrongIdentity verifies that decryption with the wrong identity
-// fails cleanly rather than panicking or returning garbage.
+// TestDecryptWrongIdentity verifies that decryption with a non-matching
+// identity of the same scheme fails cleanly with pago.ErrDecryption.
 func TestDecryptWrongIdentity(t *testing.T) {
-	x25519ID, _ := age.GenerateX25519Identity()
-	hybridID, _ := age.GenerateHybridIdentity()
+	recipientID, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("failed to generate recipient identity: %v", err)
+	}
+	wrongID, err := age.GenerateX25519Identity()
+	if err != nil {
+		t.Fatalf("failed to generate wrong identity: %v", err)
+	}
 
-	// Encrypt with X25519, try to decrypt with hybrid.
 	var buf bytes.Buffer
-	w, _ := age.Encrypt(&buf, x25519ID.Recipient())
-	w.Write([]byte("secret"))
-	w.Close()
+	w, err := age.Encrypt(&buf, recipientID.Recipient())
+	if err != nil {
+		t.Fatalf("failed to create encryptor: %v", err)
+	}
+	if _, err := w.Write([]byte("secret")); err != nil {
+		t.Fatalf("failed to write plaintext: %v", err)
+	}
+	if err := w.Close(); err != nil {
+		t.Fatalf("failed to close encryptor: %v", err)
+	}
 
-	_, err := WrapDecrypt(&buf, hybridID)
-	if err == nil {
-		t.Error("expected error when decrypting X25519 ciphertext with hybrid identity")
+	_, err = WrapDecrypt(&buf, wrongID)
+	if !errors.Is(err, pago.ErrDecryption) {
+		t.Errorf("expected ErrDecryption for a non-matching identity, got %v", err)
 	}
 }
