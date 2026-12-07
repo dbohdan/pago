@@ -55,7 +55,7 @@ New pago password stores use age's [post-quantum](https://age-encryption.org/pq-
 This protects against quantum computers that could break classical elliptic curve cryptography.
 
 New stores created with `pago init` use hybrid PQ keys by default.
-Existing stores using legacy X25519 keys (`age1...` but not `age1pq1...`) can still be used, although they should be migrated to PQ keys.
+Existing stores with legacy X25519 keys (`age1...`, not `age1pq1...`) can still be used, although they should be migrated to PQ keys.
 
 To migrate a legacy store, run `pago migrate`.
 This generates a hybrid key, adds it to your identities file while keeping the old X25519 identity, replaces the recipients file, and re-encrypts every entry.
